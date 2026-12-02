@@ -11,6 +11,7 @@ import type {
   Topics,
 } from "@do-sync-engine/core";
 import type { Service } from "@do-sync-engine/durable-object-websocket";
+import { SESSION_LOST_CLOSE_CODE } from "@do-sync-engine/durable-object-websocket/protocol";
 
 /** A query result as delivered to listeners: deeply readonly. */
 type Result<Q extends QueryRecord> = ListenerEvent<Topic, OpResult<Q[StringKey<Q>]>>["value"];
@@ -183,7 +184,12 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
         }
       });
       ws.addEventListener("error", () => fail(ws, new Error("WebSocket connection failed")));
-      ws.addEventListener("close", () => fail(ws, new Error("WebSocket connection closed")));
+      ws.addEventListener("close", (event) => {
+        // Compute before `fail`: `release` clears `socket`.
+        const restart = socket === ws && event.code === SESSION_LOST_CLOSE_CODE;
+        fail(ws, new Error("WebSocket connection closed"));
+        if (restart) store.trigger.connect();
+      });
     } catch (cause) {
       store.trigger.closed({ error: toError(cause) });
     }

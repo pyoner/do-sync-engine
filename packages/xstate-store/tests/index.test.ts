@@ -114,6 +114,32 @@ describe("createSyncStore", () => {
     expect(status(client)).toBe("connecting");
   });
 
+  it("reconnects when the server reports a lost session", () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    const types: string[] = [];
+    client.store.on("*", (event) => types.push(event.type));
+    const close = (code: number) => Object.assign(new Event("close"), { code });
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    sockets[0]?.dispatchEvent(close(4000));
+    expect(sockets).toHaveLength(2);
+    expect(status(client)).toBe("connecting");
+    expect(types).toEqual(["connecting", "opened", "closed", "connecting"]);
+
+    sockets[1]?.dispatchEvent(new Event("open"));
+    sockets[1]?.dispatchEvent(close(1000));
+    expect(sockets).toHaveLength(2);
+    expect(status(client)).toBe("disconnected");
+
+    client.connect();
+    client.disconnect();
+    sockets[2]?.dispatchEvent(close(4000));
+    expect(sockets).toHaveLength(3);
+    expect(status(client)).toBe("disconnected");
+  });
+
   it("disposal disconnects", () => {
     const sockets = installFakeWebSocket();
     const client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
