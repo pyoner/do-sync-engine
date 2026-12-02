@@ -6,6 +6,7 @@ export default defineConfig({
     entry: {
       index: "src/index.ts",
       service: "src/service.ts",
+      protocol: "src/protocol.ts",
     },
     exports: {
       devExports: true,

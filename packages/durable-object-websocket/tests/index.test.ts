@@ -1,7 +1,9 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { evictDurableObject } from "cloudflare:test";
 import { newWebSocketRpcSession, RpcStub } from "capnweb";
 import { describe, expect, it } from "vite-plus/test";
 import { SocketService, type RpcListener, type Service } from "../src/service.ts";
+import { SESSION_LOST_CLOSE_CODE, SESSION_LOST_CLOSE_REASON } from "../src/protocol.ts";
 import type { FixtureMutations, FixtureQueries } from "./cloudflare-worker.ts";
 import { Effect } from "effect";
 import { makeSyncEngine, type Query } from "@do-sync-engine/core";
@@ -20,6 +22,12 @@ async function connect(): Promise<{ client: Client; socket: WebSocket }> {
   socket.accept();
   const client = newWebSocketRpcSession<Service<FixtureQueries, FixtureMutations>>(socket);
   return { client, socket };
+}
+
+function nextClose(socket: WebSocket): Promise<CloseEvent> {
+  const { promise, resolve } = Promise.withResolvers<CloseEvent>();
+  socket.addEventListener("close", resolve, { once: true });
+  return promise;
 }
 
 function waitForCallback<T>(
@@ -84,6 +92,45 @@ describe("Durable Object Capnweb WebSocket transport", () => {
       400,
       "This endpoint only accepts WebSocket requests.",
     ]);
+  });
+
+  it("closes sockets that survived hibernation when the object wakes", async () => {
+    const stub = env.FIXTURE_SYNC_OBJECT.getByName("default");
+    const idle = await connect();
+    const caller = await connect();
+    let fresh: { client: Client; socket: WebSocket } | undefined;
+    try {
+      const key = `hib-${crypto.randomUUID()}`;
+      expect(await caller.client.sync("increment", [key, 3])).toBeUndefined();
+
+      const idleClosed = nextClose(idle.socket);
+      const callerClosed = nextClose(caller.socket);
+      await evictDurableObject(stub);
+
+      // This message wakes the object.
+      const pending = caller.client.sync("increment", [key, 1]);
+      await expect(pending).rejects.toThrow(String(SESSION_LOST_CLOSE_CODE));
+      const lost = [SESSION_LOST_CLOSE_CODE, SESSION_LOST_CLOSE_REASON];
+      const callerEvent = await callerClosed;
+      const idleEvent = await idleClosed;
+      expect([callerEvent.code, callerEvent.reason]).toEqual(lost);
+      expect([idleEvent.code, idleEvent.reason]).toEqual(lost);
+
+      fresh = await connect();
+      const topic = await fresh.client.createTopic("counter", [key]);
+      if (topic instanceof Error) throw topic;
+      const { record, listener, wait } = createListener<{
+        value: { key: string; value: number };
+      }>();
+      expect(await subscribeWithStub(fresh.client, topic, listener)).toBeUndefined();
+      await wait((e) => e.value.value === 3);
+      expect(record.events.map((e) => e.value.value)).toEqual([3]);
+    } finally {
+      for (const { client, socket } of [idle, caller, ...(fresh ? [fresh] : [])]) {
+        client[Symbol.dispose]();
+        socket.close();
+      }
+    }
   });
 
   it("handles subscribe, parameter-stub disposal, and mutation updates", async () => {

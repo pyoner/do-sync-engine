@@ -20,6 +20,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./service": "./src/service.ts",
+    "./protocol": "./src/protocol.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -31,6 +32,10 @@
       "./service": {
         "types": "./dist/service.d.mts",
         "default": "./dist/service.mjs"
+      },
+      "./protocol": {
+        "types": "./dist/protocol.d.mts",
+        "default": "./dist/protocol.mjs"
       },
       "./package.json": "./package.json"
     },

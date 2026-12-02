@@ -32,6 +32,11 @@ Bind the class as a Durable Object in `wrangler.jsonc`. Non-WebSocket requests t
 
 - `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket` base class.
 - `@do-sync-engine/durable-object-websocket/service` — `SocketService` and RPC types for subscribe, unsubscribe and sync calls.
+- `@do-sync-engine/durable-object-websocket/protocol` — `SESSION_LOST_CLOSE_CODE` and `SESSION_LOST_CLOSE_REASON`, with no runtime dependencies (safe for browser bundles).
+
+### Hibernation
+
+Sockets use the [WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/), so an idle object can hibernate while clients stay connected. Cap'n Web sessions do not survive hibernation: when the object wakes, it closes every old socket with `SESSION_LOST_CLOSE_CODE` (`4000`). Clients must reconnect and subscribe again; `@do-sync-engine/xstate-store` reconnects automatically. Subclasses that override `fetch`, `webSocketMessage`, `webSocketClose` or `webSocketError` must call `super`.
 
 ## Development
 
