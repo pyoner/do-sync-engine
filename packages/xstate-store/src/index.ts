@@ -83,13 +83,17 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       },
       disconnect: (context, _event, enqueue) => {
         if (context.status !== "connecting" && context.status !== "ready") return;
-        enqueue.effect(release);
+        enqueue.effect(() => {
+          lost = [];
+          release();
+        });
         enqueue.emit.disconnected();
         return { ...context, status: "disconnected", transport: null, topics: {}, error: null };
       },
       opened: (context, { transport }, enqueue) => {
         if (context.status !== "connecting") return;
         enqueue.emit.opened();
+        enqueue.effect(resend);
         return { ...context, status: "ready", transport };
       },
       closed: (context, { error }, enqueue) => {
@@ -148,30 +152,44 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       },
       sync: (context, { mutation, params }, enqueue) => {
         if (context.status !== "ready") return;
-        enqueue.effect(() => {
-          const current = engine;
-          if (current === undefined) return;
-          void current
-            .sync(mutation, params)
-            .catch(toError)
-            .then((result) => {
-              if (engine === current && result instanceof Error) {
-                store.trigger.failed({ error: result });
-              }
-            });
-        });
+        enqueue.effect(() => send({ mutation, params }));
       },
     },
   });
   const store = logic.createStore();
 
+  // Syncs awaiting a reply on the current socket.
+  let inflight = new Set<SyncRequest<M>>();
+  // Syncs the server never applied: unanswered when it closed with SESSION_LOST_CLOSE_CODE.
+  let lost: Array<SyncRequest<M>> = [];
+
+  function send(request: SyncRequest<M>) {
+    const current = engine;
+    if (current === undefined) return;
+    const pending = inflight;
+    pending.add(request);
+    void current
+      .sync(request.mutation, request.params)
+      .catch(toError)
+      .then((result) => {
+        pending.delete(request);
+        if (engine === current && result instanceof Error) store.trigger.failed({ error: result });
+      });
+  }
+  function resend() {
+    const requests = lost;
+    lost = [];
+    for (const request of requests) send(request);
+  }
   const fail = (ws: WebSocket, cause: unknown) => {
     if (socket === ws) store.trigger.closed({ error: toError(cause) });
   };
   function open() {
     try {
       const ws = new WebSocket(url);
+      const pending = new Set<SyncRequest<M>>();
       socket = ws;
+      inflight = pending;
       ws.addEventListener("open", () => {
         if (socket !== ws) return;
         try {
@@ -187,6 +205,7 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       ws.addEventListener("close", (event) => {
         // Compute before `fail`: `release` clears `socket`.
         const restart = socket === ws && event.code === SESSION_LOST_CLOSE_CODE;
+        if (restart) lost.push(...pending);
         fail(ws, new Error("WebSocket connection closed"));
         if (restart) store.trigger.connect();
       });

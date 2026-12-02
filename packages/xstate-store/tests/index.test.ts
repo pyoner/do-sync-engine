@@ -11,10 +11,15 @@ function installFakeWebSocket() {
 
     readyState = 1;
     closed = false;
+    sent: string[] = [];
 
     constructor() {
       super();
       sockets.push(this);
+    }
+
+    send(message: string) {
+      this.sent.push(message);
     }
 
     close() {
@@ -138,6 +143,41 @@ describe("createSyncStore", () => {
     sockets[2]?.dispatchEvent(close(4000));
     expect(sockets).toHaveLength(3);
     expect(status(client)).toBe("disconnected");
+  });
+
+  it("resends only unanswered syncs after the server reports a lost session", async () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    const close = (code: number) => Object.assign(new Event("close"), { code });
+    const syncs = (index: number) =>
+      sockets[index]?.sent.filter((message) => message.includes('"increment"')).length;
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    client.sync("increment", []);
+    client.sync("increment", []);
+    expect(syncs(0)).toBe(2);
+    // Answer the first sync; one macrotask drains the reply's promise chain.
+    sockets[0]?.dispatchEvent(new MessageEvent("message", { data: '["resolve",1,null]' }));
+    await new Promise((resolve) => setTimeout(resolve));
+
+    sockets[0]?.dispatchEvent(close(4000));
+    sockets[1]?.dispatchEvent(new Event("open"));
+    expect(syncs(1)).toBe(1);
+
+    // Other close codes give no guarantee the server skipped the sync.
+    sockets[1]?.dispatchEvent(close(1000));
+    client.connect();
+    sockets[2]?.dispatchEvent(new Event("open"));
+    expect(syncs(2)).toBe(0);
+
+    // An explicit disconnect drops lost syncs.
+    client.sync("increment", []);
+    sockets[2]?.dispatchEvent(close(4000));
+    client.disconnect();
+    client.connect();
+    sockets[4]?.dispatchEvent(new Event("open"));
+    expect(syncs(4)).toBe(0);
   });
 
   it("disposal disconnects", () => {

@@ -23,7 +23,7 @@ sync[Symbol.dispose](); // close the socket and stop the store
 
 `status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection failure. Query results in `context.topics` and in the `synced` event are typed deeply readonly (`ReadonlyDeep`), so mutating them fails to compile; the check is type-only.
 
-When the server closes the socket with code `4000` (the Durable Object woke from hibernation and lost the session), the store emits `closed` and reconnects automatically; subscribe again when status is `ready`.
+When the server closes the socket with code `4000` (the Durable Object woke from hibernation and lost the session), the store emits `closed` and reconnects automatically; subscribe again when status is `ready`. The server never applies a sync that was unanswered at that close, so the store sends those syncs again once it is `ready`. Other close codes give no such guarantee, so those syncs are not resent.
 
 ## Development
 
