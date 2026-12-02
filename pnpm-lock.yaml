@@ -447,6 +447,9 @@ importers:
       capnweb:
         specifier: 'catalog:'
         version: 0.12.0
+      ohash:
+        specifier: 'catalog:'
+        version: 2.0.12
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

@@ -41,7 +41,8 @@
   "dependencies": {
     "@do-sync-engine/core": "workspace:*",
     "@do-sync-engine/durable-object-websocket": "workspace:*",
-    "capnweb": "catalog:"
+    "capnweb": "catalog:",
+    "ohash": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",

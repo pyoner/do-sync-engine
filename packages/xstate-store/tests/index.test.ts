@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Mutation, Query, Topics } from "@do-sync-engine/core";
 import { createSyncStore } from "../src/index.ts";
 
-type Queries = { count: Query<[], number>; other: Query<[], number> };
+type Queries = {
+  count: Query<[], number>;
+  other: Query<[], number>;
+  third: Query<[], number>;
+};
 type Mutations = { increment: Mutation<[], void> };
 
 function installFakeWebSocket() {
@@ -33,8 +37,17 @@ function installFakeWebSocket() {
 }
 
 const countTopic: Topics<Queries> = { name: "count", params: [] };
+const otherTopic: Topics<Queries> = { name: "other", params: [] };
+const thirdTopic: Topics<Queries> = { name: "third", params: [] };
 const status = (client: { store: { getSnapshot: () => { context: { status: string } } } }) =>
   client.store.getSnapshot().context.status;
+const closeEvent = (code: number) => Object.assign(new Event("close"), { code });
+/** Resolves after pending microtasks, e.g. a settled RPC's promise chain. */
+const nextTask = () => new Promise((resolve) => setTimeout(resolve));
+const subscribes = (socket: { sent: string[] } | undefined, name: string) =>
+  socket?.sent.filter((m) => m.includes('"subscribe"') && m.includes(`"${name}"`)).length;
+const syncs = (socket: { sent: string[] } | undefined) =>
+  socket?.sent.filter((m) => m.includes('"increment"')).length;
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -119,65 +132,138 @@ describe("createSyncStore", () => {
     expect(status(client)).toBe("connecting");
   });
 
-  it("reconnects when the server reports a lost session", () => {
+  it("replaces a lost session without leaving ready", () => {
     const sockets = installFakeWebSocket();
     using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
     const types: string[] = [];
     client.store.on("*", (event) => types.push(event.type));
-    const close = (code: number) => Object.assign(new Event("close"), { code });
 
     client.connect();
     sockets[0]?.dispatchEvent(new Event("open"));
-    sockets[0]?.dispatchEvent(close(4000));
+    sockets[0]?.dispatchEvent(closeEvent(4000));
     expect(sockets).toHaveLength(2);
-    expect(status(client)).toBe("connecting");
-    expect(types).toEqual(["connecting", "opened", "closed", "connecting"]);
+    expect(status(client)).toBe("ready");
+    expect(client.store.getSnapshot().context.transport).toBeNull();
+    expect(types).toEqual(["connecting", "opened", "reconnecting"]);
 
     sockets[1]?.dispatchEvent(new Event("open"));
-    sockets[1]?.dispatchEvent(close(1000));
+    expect(client.store.getSnapshot().context.transport).toBe(sockets[1]);
+    expect(types).toEqual(["connecting", "opened", "reconnecting", "opened"]);
+
+    sockets[1]?.dispatchEvent(closeEvent(1000));
     expect(sockets).toHaveLength(2);
     expect(status(client)).toBe("disconnected");
 
     client.connect();
     client.disconnect();
-    sockets[2]?.dispatchEvent(close(4000));
+    sockets[2]?.dispatchEvent(closeEvent(4000));
     expect(sockets).toHaveLength(3);
     expect(status(client)).toBe("disconnected");
+  });
+
+  it("resubscribes and sends commands queued during the reconnect", () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    client.subscribe(countTopic, "a");
+    client.subscribe(otherTopic);
+    client.unsubscribe(otherTopic);
+    sockets[0]?.dispatchEvent(closeEvent(4000));
+
+    client.subscribe(thirdTopic);
+    client.unsubscribe(countTopic, "a");
+    client.sync("increment", []);
+    expect(sockets[1]?.sent).toEqual([]);
+
+    sockets[1]?.dispatchEvent(new Event("open"));
+    expect(["count", "other", "third"].map((name) => subscribes(sockets[1], name))).toEqual([
+      0, 0, 1,
+    ]);
+    expect(syncs(sockets[1])).toBe(1);
+  });
+
+  it("replays a subscribe that was in flight when the session was lost", async () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    client.subscribe(countTopic);
+    sockets[0]?.dispatchEvent(closeEvent(4000));
+    // One macrotask settles the old session's rejection of the in-flight subscribe.
+    await nextTask();
+
+    sockets[1]?.dispatchEvent(new Event("open"));
+    expect(subscribes(sockets[1], "count")).toBe(1);
+  });
+
+  it("does not replay a subscribe the live server rejected", async () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    client.subscribe(countTopic);
+    sockets[0]?.dispatchEvent(
+      new MessageEvent("message", { data: '["resolve",1,["error","Error","rejected"]]' }),
+    );
+    await nextTask();
+    expect(client.store.getSnapshot().context.error?.message).toBe("rejected");
+
+    sockets[0]?.dispatchEvent(closeEvent(4000));
+    sockets[1]?.dispatchEvent(new Event("open"));
+    expect(subscribes(sockets[1], "count")).toBe(0);
+  });
+
+  it("disconnects and forgets subscriptions when the replacement socket fails", () => {
+    const sockets = installFakeWebSocket();
+    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+
+    client.connect();
+    sockets[0]?.dispatchEvent(new Event("open"));
+    client.subscribe(countTopic);
+    sockets[0]?.dispatchEvent(closeEvent(4000));
+    sockets[1]?.dispatchEvent(new Event("error"));
+    expect(status(client)).toBe("disconnected");
+    expect(client.store.getSnapshot().context.topics).toEqual({});
+
+    client.connect();
+    sockets[2]?.dispatchEvent(new Event("open"));
+    expect(subscribes(sockets[2], "count")).toBe(0);
   });
 
   it("resends only unanswered syncs after the server reports a lost session", async () => {
     const sockets = installFakeWebSocket();
     using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
-    const close = (code: number) => Object.assign(new Event("close"), { code });
-    const syncs = (index: number) =>
-      sockets[index]?.sent.filter((message) => message.includes('"increment"')).length;
 
     client.connect();
     sockets[0]?.dispatchEvent(new Event("open"));
     client.sync("increment", []);
     client.sync("increment", []);
-    expect(syncs(0)).toBe(2);
+    expect(syncs(sockets[0])).toBe(2);
     // Answer the first sync; one macrotask drains the reply's promise chain.
     sockets[0]?.dispatchEvent(new MessageEvent("message", { data: '["resolve",1,null]' }));
-    await new Promise((resolve) => setTimeout(resolve));
+    await nextTask();
 
-    sockets[0]?.dispatchEvent(close(4000));
+    sockets[0]?.dispatchEvent(closeEvent(4000));
     sockets[1]?.dispatchEvent(new Event("open"));
-    expect(syncs(1)).toBe(1);
+    expect(syncs(sockets[1])).toBe(1);
 
     // Other close codes give no guarantee the server skipped the sync.
-    sockets[1]?.dispatchEvent(close(1000));
+    sockets[1]?.dispatchEvent(closeEvent(1000));
     client.connect();
     sockets[2]?.dispatchEvent(new Event("open"));
-    expect(syncs(2)).toBe(0);
+    expect(syncs(sockets[2])).toBe(0);
 
     // An explicit disconnect drops lost syncs.
     client.sync("increment", []);
-    sockets[2]?.dispatchEvent(close(4000));
+    sockets[2]?.dispatchEvent(closeEvent(4000));
     client.disconnect();
     client.connect();
     sockets[4]?.dispatchEvent(new Event("open"));
-    expect(syncs(4)).toBe(0);
+    expect(syncs(sockets[4])).toBe(0);
   });
 
   it("disposal disconnects", () => {

@@ -1,4 +1,5 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { evictDurableObject } from "cloudflare:test";
 import { newWebSocketRpcSession, RpcStub } from "capnweb";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createSyncStore } from "@do-sync-engine/xstate-store";
@@ -219,6 +220,91 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     } finally {
       client[Symbol.dispose]();
       socket.close();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps results and resubscribes after the Durable Object hibernates", async () => {
+    // Each construction opens a real socket to the Worker, so the store can reconnect.
+    const created: LiveWebSocket[] = [];
+    class LiveWebSocket extends EventTarget {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      #socket: WebSocket | undefined;
+
+      constructor() {
+        super();
+        created.push(this);
+        void exports.default
+          .fetch(
+            new Request("https://example.com/api/todos", { headers: { Upgrade: "websocket" } }),
+          )
+          .then((response) => {
+            const socket = response.webSocket!;
+            socket.accept();
+            this.#socket = socket;
+            socket.addEventListener("message", ({ data }) =>
+              this.dispatchEvent(new MessageEvent("message", { data })),
+            );
+            socket.addEventListener("close", ({ code, reason }) =>
+              this.dispatchEvent(new CloseEvent("close", { code, reason })),
+            );
+            socket.addEventListener("error", () => this.dispatchEvent(new Event("error")));
+            this.dispatchEvent(new Event("open"));
+          });
+      }
+
+      get readyState() {
+        return this.#socket?.readyState ?? LiveWebSocket.CONNECTING;
+      }
+
+      send(message: string) {
+        this.#socket?.send(message);
+      }
+
+      close() {
+        this.#socket?.close();
+      }
+    }
+    vi.stubGlobal("WebSocket", LiveWebSocket);
+    const client = createSyncStore<TodoQueries, TodoMutations>({
+      url: "ws://example.com/api/todos",
+    });
+    const allTopic: Topics<TodoQueries> = { name: "allTodos", params: [] };
+    const resultsKey = "todos";
+    const title = `hibernate-${crypto.randomUUID()}`;
+    const hasTitle = (topics: Record<string, unknown>) =>
+      Array.isArray(topics[resultsKey]) &&
+      topics[resultsKey].some((todo: TodoSummary) => todo.title === title);
+
+    try {
+      client.connect();
+      await waitForContext(client.store, ({ status }) => status === "ready");
+      client.subscribe(allTopic, resultsKey);
+      await waitForContext(client.store, ({ topics }) => Array.isArray(topics[resultsKey]));
+
+      const seen: Array<[string, boolean]> = [];
+      const watch = client.store.subscribe(({ context }) =>
+        seen.push([context.status, Array.isArray(context.topics[resultsKey])]),
+      );
+      await evictDurableObject(env.TODO_STORE.getByName("default"));
+      // This sync wakes the object, which closes the old socket with 4000.
+      client.sync("addTodo", [title]);
+      const { topics } = await waitForContext(client.store, ({ topics }) => hasTitle(topics));
+      watch.unsubscribe();
+
+      expect(created).toHaveLength(2);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every(([status, hasResults]) => status === "ready" && hasResults)).toBe(true);
+      const added = (topics[resultsKey] as TodoSummary[]).filter((todo) => todo.title === title);
+      expect(added).toHaveLength(1);
+
+      client.sync("deleteTodo", [added[0]!.id]);
+      await waitForContext(client.store, ({ topics }) => !hasTitle(topics));
+    } finally {
+      client[Symbol.dispose]();
       vi.unstubAllGlobals();
     }
   });
