@@ -27,3 +27,6 @@ dist-ssr
 # AI agent worktrees
 .claude/worktrees/
 local:/
+
+# Antigravity runtime system skills
+skills/system/
