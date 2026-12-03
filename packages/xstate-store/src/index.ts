@@ -1,5 +1,4 @@
 import { createStoreLogic, type ExtractEvents, type Store } from "@xstate/store";
-import { RpcStub, newWebSocketRpcSession } from "capnweb";
 import { hash } from "ohash";
 import type {
   ListenerEvent,
@@ -11,8 +10,12 @@ import type {
   Topic,
   Topics,
 } from "@do-sync-engine/core";
-import type { Service } from "@do-sync-engine/durable-object-websocket";
-import { SESSION_LOST_CLOSE_CODE } from "@do-sync-engine/durable-object-websocket/protocol";
+import {
+  jsonCodec,
+  type ClientMessage,
+  type Codec,
+  type ServerMessage,
+} from "@do-sync-engine/durable-object-websocket/protocol";
 
 /** A query result as delivered to listeners: deeply readonly. */
 type Result<Q extends QueryRecord> = ListenerEvent<Topic, OpResult<Q[StringKey<Q>]>>["value"];
@@ -27,12 +30,10 @@ type SyncRequest<M extends MutationRecord> = {
   mutation: StringKey<M>;
   params: OpParams<M[StringKey<M>]>;
 };
-type Subscription<Q extends QueryRecord> = { topic: Topics<Q>; key: string };
 type Events<Q extends QueryRecord, M extends MutationRecord> = {
   connect: {};
   disconnect: {};
   opened: { transport: WebSocket };
-  lost: {};
   closed: { error: Error };
   failed: { error: Error };
   synced: { key: string; value: unknown };
@@ -44,7 +45,6 @@ type Emitted<Q extends QueryRecord> = {
   connecting: {};
   disconnected: {};
   opened: {};
-  reconnecting: {};
   closed: { error: Error };
   failed: { error: Error };
   synced: { key: string; value: Result<Q> };
@@ -65,16 +65,18 @@ export interface SyncStore<Q extends QueryRecord, M extends MutationRecord> {
 }
 
 const toError = (cause: unknown) =>
-  new Error(cause instanceof Error ? cause.message : String(cause), { cause });
+  cause instanceof Error ? cause : new Error(String(cause), { cause });
 
 export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>({
   url,
+  codec = jsonCodec,
 }: {
   url: string;
+  codec?: Codec;
 }): SyncStore<Q, M> {
-  // Live socket + its RPC stub. Commands only run in `ready`, where these are current.
   let socket: WebSocket | undefined;
-  let engine: RpcStub<Service> | undefined;
+  /** Active topic hash -> store.context.topics key. */
+  const subscriptions = new Map<string, string>();
 
   const logic = createStoreLogic<Context<Q>, Events<Q, M>, Emitted<Q>>({
     context: (): Context<Q> => ({ status: "idle", error: null, transport: null, topics: {} }),
@@ -88,7 +90,6 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       disconnect: (context, _event, enqueue) => {
         if (context.status !== "connecting" && context.status !== "ready") return;
         enqueue.effect(() => {
-          queued = [];
           subscriptions.clear();
           release();
         });
@@ -96,21 +97,9 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
         return { ...context, status: "disconnected", transport: null, topics: {}, error: null };
       },
       opened: (context, { transport }, enqueue) => {
-        // In `ready`: the socket that replaces a lost session opened.
-        if (context.status !== "connecting" && context.status !== "ready") return;
+        if (context.status !== "connecting") return;
         enqueue.emit.opened();
-        enqueue.effect(replay);
         return { ...context, status: "ready", transport };
-      },
-      lost: (context, _event, enqueue) => {
-        if (context.status !== "ready") return;
-        enqueue.effect(() => {
-          queued.push(...inflight);
-          release();
-          open();
-        });
-        enqueue.emit.reconnecting();
-        return { ...context, transport: null };
       },
       closed: (context, { error }, enqueue) => {
         if (context.status !== "connecting" && context.status !== "ready") return;
@@ -135,10 +124,8 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       subscribe: (context, { topic, key }, enqueue) => {
         if (context.status !== "ready") return;
         enqueue.effect(() => {
-          const id = hash(topic);
-          const entry = { topic, key };
-          subscriptions.set(id, entry);
-          sendSubscribe(id, entry);
+          subscriptions.set(hash(topic), key);
+          send({ _tag: "Subscribe", topic });
         });
         return { ...context, error: null };
       },
@@ -146,112 +133,76 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
         if (context.status !== "ready") return;
         enqueue.effect(() => {
           subscriptions.delete(hash(topic));
-          const current = engine;
-          if (current === undefined) return;
-          void current
-            .unsubscribe(topic)
-            .catch(toError)
-            .then((result) => {
-              if (engine === current && result instanceof Error) {
-                store.trigger.failed({ error: result });
-              }
-            });
+          send({ _tag: "Unsubscribe", topic });
         });
         const { [key]: _removed, ...topics } = context.topics;
         return { ...context, topics };
       },
       sync: (context, { mutation, params }, enqueue) => {
         if (context.status !== "ready") return;
-        enqueue.effect(() => send({ mutation, params }));
+        enqueue.effect(() => send({ _tag: "Sync", mutation, params } as ClientMessage<Q, M>));
       },
     },
   });
   const store = logic.createStore();
 
-  // Syncs awaiting a reply on the current socket.
-  let inflight = new Set<SyncRequest<M>>();
-  // Syncs waiting for a live session; includes syncs unanswered when the server closed with SESSION_LOST_CLOSE_CODE (never applied).
-  let queued: Array<SyncRequest<M>> = [];
-  // Subscriptions the server should hold, by topic hash; replayed when a lost session is replaced.
-  const subscriptions = new Map<string, Subscription<Q>>();
+  function send(message: ClientMessage<Q, M>) {
+    const current = socket;
+    if (current === undefined) return;
+    try {
+      current.send(codec.encode(message));
+    } catch (cause) {
+      store.trigger.failed({ error: toError(cause) });
+    }
+  }
 
-  function send(request: SyncRequest<M>) {
-    const current = engine;
-    if (current === undefined) {
-      queued.push(request);
+  function handleMessage(data: unknown) {
+    if (typeof data !== "string") return;
+    let message: ServerMessage<Q>;
+    try {
+      message = codec.decode(data) as ServerMessage<Q>;
+    } catch (cause) {
+      store.trigger.failed({ error: toError(cause) });
       return;
     }
-    const pending = inflight;
-    pending.add(request);
-    void current
-      .sync(request.mutation, request.params)
-      .catch(toError)
-      .then((result) => {
-        pending.delete(request);
-        if (engine === current && result instanceof Error) store.trigger.failed({ error: result });
-      });
+    if (message === null || typeof message !== "object") return;
+    switch (message._tag) {
+      case "Update": {
+        const key = subscriptions.get(hash(message.topic));
+        if (key !== undefined) store.trigger.synced({ key, value: message.value });
+        break;
+      }
+      case "Error": {
+        store.trigger.failed({ error: new Error(message.message) });
+        break;
+      }
+    }
   }
-  function sendSubscribe(id: string, entry: Subscription<Q>) {
-    const current = engine;
-    if (current === undefined) return;
-    const listener = new RpcStub((event: { value: unknown }) => {
-      if (engine === current) store.trigger.synced({ key: entry.key, value: event.value });
-    });
-    void current
-      .subscribe(entry.topic, listener)
-      .catch(toError)
-      .finally(() => listener[Symbol.dispose]())
-      .then((result) => {
-        // Only a rejection from the live session: a lost session also rejects in-flight calls.
-        if (engine === current && result instanceof Error) {
-          if (subscriptions.get(id) === entry) subscriptions.delete(id);
-          store.trigger.failed({ error: result });
-        }
-      });
-  }
-  function replay() {
-    for (const [id, entry] of subscriptions) sendSubscribe(id, entry);
-    const requests = queued;
-    queued = [];
-    for (const request of requests) send(request);
-  }
+
   const fail = (ws: WebSocket, cause: unknown) => {
     if (socket === ws) store.trigger.closed({ error: toError(cause) });
   };
+
   function open() {
     try {
       const ws = new WebSocket(url);
       socket = ws;
-      inflight = new Set();
       ws.addEventListener("open", () => {
-        if (socket !== ws) return;
-        try {
-          const current = newWebSocketRpcSession<Service>(ws);
-          engine = current;
-          current.onRpcBroken((error) => fail(ws, error));
-          store.trigger.opened({ transport: ws });
-        } catch (cause) {
-          fail(ws, cause);
-        }
+        if (socket === ws) store.trigger.opened({ transport: ws });
+      });
+      ws.addEventListener("message", (event) => {
+        if (socket === ws) handleMessage(event.data);
       });
       ws.addEventListener("error", () => fail(ws, new Error("WebSocket connection failed")));
-      ws.addEventListener("close", (event) => {
-        // `engine` is set only once this socket's session is live.
-        if (socket === ws && engine !== undefined && event.code === SESSION_LOST_CLOSE_CODE) {
-          store.trigger.lost();
-        } else {
-          fail(ws, new Error("WebSocket connection closed"));
-        }
-      });
+      ws.addEventListener("close", () => fail(ws, new Error("WebSocket connection closed")));
     } catch (cause) {
       store.trigger.closed({ error: toError(cause) });
     }
   }
+
   function release() {
     const ws = socket;
     socket = undefined;
-    engine?.[Symbol.dispose]();
-    engine = undefined;
     if (ws !== undefined && ws.readyState < WebSocket.CLOSING) ws.close();
   }
 

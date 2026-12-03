@@ -23,17 +23,12 @@ import type {
   Topic,
 } from "./types";
 
-type AnyListener = Listener<ListenerEvent, object>;
+type AnyListener = Listener<ListenerEvent>;
 
-const make = <
-  Id,
-  Queries extends QueryRecord,
-  Mutations extends MutationRecord,
-  ListenerProperties extends object,
->(
-  options: SyncEngineOptions<Id, Queries, Mutations, ListenerProperties>,
+const make = <Id, Queries extends QueryRecord, Mutations extends MutationRecord>(
+  options: SyncEngineOptions<Id, Queries, Mutations>,
   context: Context.Context<SyncEngineServices<Queries, Mutations>>,
-): SyncEngine<Id, Queries, Mutations, ListenerProperties> => {
+): SyncEngine<Id, Queries, Mutations> => {
   // Erased view of the options; the typed overloads come from `SyncEngine`.
   const queries: QueryRecord = options.queries;
   const mutations: MutationRecord = options.mutations;
@@ -48,6 +43,31 @@ const make = <
 
   const prune = (topic: Topic, listeners: Map<Id, AnyListener>): void => {
     if (listeners.size === 0) MutableHashMap.remove(registry, topic);
+  };
+
+  const resolveId = (
+    topic: Topic,
+    listeners: Option.Option<Map<Id, AnyListener>>,
+    listener: AnyListener,
+    id?: Id,
+  ): Option.Option<Id> =>
+    Option.fromUndefinedOr(id).pipe(
+      Option.orElse(() =>
+        Option.flatMap(listeners, (registered) =>
+          Arr.findFirst(registered, ([, candidate]) => candidate === listener),
+        ).pipe(Option.map(([registeredId]) => registeredId)),
+      ),
+      Option.orElse(() => Option.fromUndefinedOr(createId?.(topic, listener))),
+    );
+
+  const register = (
+    topic: Topic,
+    listeners: Option.Option<Map<Id, AnyListener>>,
+    id: Id,
+    listener: AnyListener,
+  ): void => {
+    if (Option.isSome(listeners)) listeners.value.set(id, listener);
+    else MutableHashMap.set(registry, topic, new Map([[id, listener]]));
   };
 
   const query = Effect.fnUntraced(function* (topic: Topic) {
@@ -68,29 +88,27 @@ const make = <
     }
   };
 
-  const createTopic = (name: string, params: BaseParams) =>
-    Record.has(queries, name)
-      ? Effect.succeed({ name, params })
-      : Effect.fail(new UnknownQueryError({ query: name }));
-
   const subscribe = Effect.fnUntraced(function* (topic: Topic, listener: AnyListener, id?: Id) {
     const listeners = MutableHashMap.get(registry, topic);
-    const listenerId = Option.fromUndefinedOr(id).pipe(
-      Option.orElse(() =>
-        Option.flatMap(listeners, (registered) =>
-          Arr.findFirst(registered, ([, candidate]) => candidate === listener),
-        ).pipe(Option.map(([registeredId]) => registeredId)),
-      ),
-      Option.orElse(() => Option.fromUndefinedOr(createId?.(topic, listener))),
-    );
+    const listenerId = resolveId(topic, listeners, listener, id);
     if (Option.isNone(listenerId)) return yield* new MissingSubscriptionIdError();
 
     const value = yield* query(topic);
-    if (Option.isSome(listeners)) listeners.value.set(listenerId.value, listener);
-    else MutableHashMap.set(registry, topic, new Map([[listenerId.value, listener]]));
+    register(topic, listeners, listenerId.value, listener);
     const event = { topic, value };
     remember(listener, hash(event));
     listener(event);
+    return listenerId.value;
+  });
+
+  const restore = Effect.fnUntraced(function* (topic: Topic, listener: AnyListener, id?: Id) {
+    if (!Record.has(queries, topic.name))
+      return yield* new UnknownQueryError({ query: topic.name });
+    const listeners = MutableHashMap.get(registry, topic);
+    const listenerId = resolveId(topic, listeners, listener, id);
+    if (Option.isNone(listenerId)) return yield* new MissingSubscriptionIdError();
+
+    register(topic, listeners, listenerId.value, listener);
     return listenerId.value;
   });
 
@@ -143,23 +161,17 @@ const make = <
       );
     });
 
-  return { createTopic, subscribe, unsubscribe, sync, subscriptions } as unknown as SyncEngine<
+  return { subscribe, restore, unsubscribe, sync, subscriptions } as unknown as SyncEngine<
     Id,
     Queries,
-    Mutations,
-    ListenerProperties
+    Mutations
   >;
 };
 
-export const makeSyncEngine = <
-  Id,
-  Queries extends QueryRecord,
-  Mutations extends MutationRecord,
-  ListenerProperties extends object = object,
->(
-  options: SyncEngineOptions<Id, Queries, Mutations, ListenerProperties>,
+export const makeSyncEngine = <Id, Queries extends QueryRecord, Mutations extends MutationRecord>(
+  options: SyncEngineOptions<Id, Queries, Mutations>,
 ): Effect.Effect<
-  SyncEngine<Id, Queries, Mutations, ListenerProperties>,
+  SyncEngine<Id, Queries, Mutations>,
   never,
   SyncEngineServices<Queries, Mutations>
 > =>
@@ -172,9 +184,8 @@ export const syncEngineLayer = <
   Id,
   Queries extends QueryRecord,
   Mutations extends MutationRecord,
-  ListenerProperties extends object = object,
 >(
-  service: Context.Key<Identifier, SyncEngine<Id, Queries, Mutations, ListenerProperties>>,
-  options: SyncEngineOptions<Id, Queries, Mutations, ListenerProperties>,
+  service: Context.Key<Identifier, SyncEngine<Id, Queries, Mutations>>,
+  options: SyncEngineOptions<Id, Queries, Mutations>,
 ): Layer.Layer<Identifier, never, SyncEngineServices<Queries, Mutations>> =>
   Layer.effect(service, makeSyncEngine(options));

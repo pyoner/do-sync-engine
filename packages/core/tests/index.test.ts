@@ -33,9 +33,8 @@ test("exports canonical topic and listener APIs", async () => {
       run: () => Effect.succeed({ ok: true }),
     } satisfies Mutation<[], { ok: boolean }>,
   };
-  type ListenerProperties = { marker: string };
   const engine = Effect.runSync(
-    makeSyncEngine<string, typeof queries, typeof mutations, ListenerProperties>({
+    makeSyncEngine<string, typeof queries, typeof mutations>({
       queries,
       mutations,
       createId: () => crypto.randomUUID(),
@@ -50,21 +49,11 @@ test("exports canonical topic and listener APIs", async () => {
     void invalidParams;
   }
 
-  const topic = Effect.runSync(engine.createTopic("numbers", []));
-
-  expect(topic).toEqual({
-    name: "numbers",
-    params: [],
-  });
-
-  const listener: Listener<
-    ListenerEvent<Topic<"numbers", []>, number>,
-    ListenerProperties
-  > = Object.assign(() => {}, { marker: "numbers" });
+  const topic: Topic<"numbers", []> = { name: "numbers", params: [] };
+  const listener: Listener<ListenerEvent<Topic<"numbers", []>, number>> = () => {};
   const listenerId = Effect.runSync(engine.subscribe(topic, listener));
   const subscription = Effect.runSync(engine.subscriptions(topic))[0];
   expect(subscription?.listener).toBe(listener);
-  expect(subscription?.listener.marker).toBe("numbers");
   expect(listenerId).toBeDefined();
   Effect.runSync(engine.unsubscribe(topic, listener));
   Effect.runSync(engine.unsubscribe(topic, listener));
@@ -90,7 +79,7 @@ test("typed topic params, listener values, mutations, and sync", async () => {
       createId: () => crypto.randomUUID(),
     }),
   );
-  const topic: Topic<"numbers", []> = Effect.runSync(engine.createTopic("numbers", []));
+  const topic: Topic<"numbers", []> = { name: "numbers", params: [] };
   const events: Array<{ topic: Topic<"numbers", []>; value: readonly number[] }> = [];
 
   const listener: Listener<ListenerEvent<Topic<"numbers", []>, number[]>> = ({
@@ -105,9 +94,9 @@ test("typed topic params, listener values, mutations, and sync", async () => {
 
   if (false as boolean) {
     // @ts-expect-error — unknown topic names are rejected
-    void engine.createTopic("missing", []);
-    // @ts-expect-error — createTopic params must be an empty tuple
-    void engine.createTopic("numbers", [1]);
+    void engine.subscribe({ name: "missing", params: [] }, () => {});
+    // @ts-expect-error — subscribe params must be an empty tuple
+    void engine.subscribe({ name: "numbers", params: [1] }, () => {});
     // @ts-expect-error — subscribe callback must receive a listener event
     void engine.subscribe(topic, (value: number) => value.toFixed());
     // @ts-expect-error — sync expects no params
@@ -146,7 +135,7 @@ test("delivers each listener only events it has not already received", () => {
   const engine = Effect.runSync(
     makeSyncEngine<string, typeof queries, typeof mutations>({ queries, mutations }),
   );
-  const topic = Effect.runSync(engine.createTopic("rows", []));
+  const topic: Topic<"rows", []> = { name: "rows", params: [] };
   const first: Array<readonly string[]> = [];
   const late: Array<readonly string[]> = [];
 
@@ -165,7 +154,8 @@ test("delivers each listener only events it has not already received", () => {
   Effect.runSync(engine.subscribe(topic, lateListener, "late"));
   expect(late).toEqual([["b"], ["a"], ["a"]]);
 });
-test("typed createTopic params and listener handle", async () => {
+
+test("typed topic params and listener handle", async () => {
   const queries = {
     numbers: {
       tables: toTables(["numbers"]),
@@ -181,14 +171,14 @@ test("typed createTopic params and listener handle", async () => {
   const engine = Effect.runSync(
     makeSyncEngine({ queries, mutations, createId: () => crypto.randomUUID() }),
   );
-  const topic = Effect.runSync(engine.createTopic("numbers", [42]));
+  const topic: Topic<"numbers", [number]> = { name: "numbers", params: [42] };
   const listener: Listener = () => {};
 
   if (false as boolean) {
     // @ts-expect-error — unknown query name
-    void engine.createTopic("missing", [42]);
+    void engine.subscribe({ name: "missing", params: [42] }, listener);
     // @ts-expect-error — query param must be a number
-    void engine.createTopic("numbers", ["42"]);
+    void engine.subscribe({ name: "numbers", params: ["42"] }, listener);
     // @ts-expect-error — subscribe callback belongs in the second position
     void engine.subscribe(topic, [42]);
   }
@@ -199,12 +189,12 @@ test("typed createTopic params and listener handle", async () => {
 
 test("uses structural topic equality for listener registration", () => {
   let offset = 0;
+  type Filter = { page: { current: number; total: number }; search: string };
   const queries = {
     numbers: {
       tables: toTables(["numbers"]),
-      run: (filter: { page: { current: number; total: number }; search: string }) =>
-        Effect.sync(() => filter.page.current + filter.page.total + offset),
-    } satisfies Query<[{ page: { current: number; total: number }; search: string }], number>,
+      run: (filter: Filter) => Effect.sync(() => filter.page.current + filter.page.total + offset),
+    } satisfies Query<[Filter], number>,
   };
   const mutations = {
     noop: {
@@ -219,15 +209,18 @@ test("uses structural topic equality for listener registration", () => {
   const engine = Effect.runSync(
     makeSyncEngine({ queries, mutations, createId: () => crypto.randomUUID() }),
   );
-  const firstTopic = Effect.runSync(
-    engine.createTopic("numbers", [{ page: { current: 1, total: 2 }, search: "one" }]),
-  );
-  const equivalentTopic = Effect.runSync(
-    engine.createTopic("numbers", [{ search: "one", page: { total: 2, current: 1 } }]),
-  );
-  const distinctTopic = Effect.runSync(
-    engine.createTopic("numbers", [{ page: { current: 2, total: 2 }, search: "one" }]),
-  );
+  const firstTopic: Topic<"numbers", [Filter]> = {
+    name: "numbers",
+    params: [{ page: { current: 1, total: 2 }, search: "one" }],
+  };
+  const equivalentTopic: Topic<"numbers", [Filter]> = {
+    name: "numbers",
+    params: [{ search: "one", page: { total: 2, current: 1 } }],
+  };
+  const distinctTopic: Topic<"numbers", [Filter]> = {
+    name: "numbers",
+    params: [{ page: { current: 2, total: 2 }, search: "one" }],
+  };
   const firstEvents: number[] = [];
   const secondEvents: number[] = [];
   const firstListener: Listener = ({ value }) => firstEvents.push(value);
@@ -274,8 +267,8 @@ test("supports explicit IDs and every unsubscribe form", () => {
       },
     }),
   );
-  const topic = Effect.runSync(engine.createTopic("value", []));
-  const isolatedTopic = Effect.runSync(engine.createTopic("value", []));
+  const topic: Topic<"value", []> = { name: "value", params: [] };
+  const isolatedTopic: Topic<"value", []> = { name: "value", params: [] };
   const first: number[] = [];
   const second: number[] = [];
   const firstListener: Listener = ({ value }) => first.push(value);
@@ -297,6 +290,54 @@ test("supports explicit IDs and every unsubscribe form", () => {
   expect(second).toEqual([0, 1, 2, 3]);
 });
 
+test("restores subscriptions silently and delivers on next sync", () => {
+  let queryRuns = 0;
+  let count = 10;
+  const queries = {
+    count: {
+      tables: toTables(["count"]),
+      run: () =>
+        Effect.sync(() => {
+          queryRuns += 1;
+          return count;
+        }),
+    } satisfies Query<[], number>,
+  };
+  const mutations = {
+    bump: {
+      tables: toTables(["count"]),
+      run: () => Effect.sync(() => void (count += 1)),
+    } satisfies Mutation<[], void>,
+  };
+  const engine = Effect.runSync(
+    makeSyncEngine<string, typeof queries, typeof mutations>({ queries, mutations }),
+  );
+  const topic: Topic<"count", []> = { name: "count", params: [] };
+  const events: number[] = [];
+
+  expect(Effect.runSync(engine.restore(topic, ({ value }) => events.push(value), "a"))).toBe("a");
+  expect(queryRuns).toBe(0);
+  expect(events).toEqual([]);
+  expect(Effect.runSync(engine.subscriptions(topic))).toHaveLength(1);
+
+  Effect.runSync(engine.sync("bump", []));
+  expect(queryRuns).toBe(1);
+  expect(events).toEqual([11]);
+
+  Effect.runSync(engine.unsubscribe(topic, "a"));
+  Effect.runSync(engine.sync("bump", []));
+  expect(events).toEqual([11]);
+
+  expect(
+    Effect.runSync(
+      Effect.flip(engine.restore({ name: "missing", params: [] } as never, () => {}, "a")),
+    ),
+  ).toBeInstanceOf(UnknownQueryError);
+  expect(Effect.runSync(Effect.flip(engine.restore(topic, () => {})))).toBeInstanceOf(
+    MissingSubscriptionIdError,
+  );
+});
+
 class QueryFailed extends Schema.TaggedError<QueryFailed>()("QueryFailed", {}) {}
 
 test("preserves an explicit listener when replacement query fails", () => {
@@ -304,7 +345,6 @@ test("preserves an explicit listener when replacement query fails", () => {
   let n = 0;
   const originalEvents: number[] = [];
   const replacementEvents: number[] = [];
-  type ListenerProperties = { source: string };
   const queries = {
     value: {
       tables: toTables(["value"]),
@@ -315,14 +355,14 @@ test("preserves an explicit listener when replacement query fails", () => {
     touch: { tables: toTables(["value"]), run: () => Effect.sync(() => void n++) },
   };
   const engine = Effect.runSync(
-    makeSyncEngine<string, typeof queries, typeof mutations, ListenerProperties>({
+    makeSyncEngine<string, typeof queries, typeof mutations>({
       queries,
       mutations,
     }),
   );
-  const topic = Effect.runSync(engine.createTopic("value", []));
-  const original = Object.assign(() => originalEvents.push(1), { source: "original" });
-  const replacement = Object.assign(() => replacementEvents.push(1), { source: "replacement" });
+  const topic: Topic<"value", []> = { name: "value", params: [] };
+  const original = () => originalEvents.push(1);
+  const replacement = () => replacementEvents.push(1);
 
   expect(Effect.runSync(engine.subscribe(topic, original, "same"))).toBe("same");
   shouldFail = true;
@@ -331,7 +371,6 @@ test("preserves an explicit listener when replacement query fails", () => {
   );
   const subscription = Effect.runSync(engine.subscriptions(topic))[0];
   expect(subscription?.listener).toBe(original);
-  expect(subscription?.listener.source).toBe("original");
 
   shouldFail = false;
   expect(Effect.runSync(engine.sync("touch", []))).toBeUndefined();
@@ -346,7 +385,7 @@ test("enumerates active subscriptions", () => {
       mutations: {},
     }),
   );
-  const topic = Effect.runSync(engine.createTopic("value", []));
+  const topic: Topic<"value", []> = { name: "value", params: [] };
   const firstListener: Listener = () => undefined;
   const secondListener: Listener = () => undefined;
   expect(Effect.runSync(engine.subscribe(topic, firstListener, "first"))).toBe("first");
@@ -365,18 +404,17 @@ test("enumerates active subscriptions", () => {
 test("passes subscription arguments to numeric ID factories", () => {
   const received: unknown[][] = [];
   const engine = Effect.runSync(
-    makeSyncEngine<number, { value: Query<[], number> }, {}, { marker: string }>({
+    makeSyncEngine<number, { value: Query<[], number> }, {}>({
       queries: { value: { tables: toTables([]), run: () => Effect.succeed(1) } },
       mutations: {},
       createId: (topic, listener) => {
-        expect(listener.marker).toBe("value");
         received.push([topic, listener]);
         return 7;
       },
     }),
   );
-  const topic = Effect.runSync(engine.createTopic("value", []));
-  const listener = Object.assign(() => undefined, { marker: "value" });
+  const topic: Topic<"value", []> = { name: "value", params: [] };
+  const listener = () => undefined;
   expect(Effect.runSync(engine.subscribe(topic, listener))).toBe(7);
   expect(received).toEqual([[topic, listener]]);
 });
@@ -403,7 +441,7 @@ test("builds the engine from a Context.Service layer with query services", () =>
   const events: Array<readonly number[]> = [];
   const program = Effect.gen(function* () {
     const engine = yield* Engine;
-    const topic = yield* engine.createTopic("rows", []);
+    const topic: Topic<"rows", []> = { name: "rows", params: [] };
     yield* engine.subscribe(topic, ({ value }) => events.push(value), "a");
     yield* engine.sync("add", [2]);
   });
@@ -438,7 +476,7 @@ test("fails with tagged errors for unknown names and missing ids", () => {
   const engine = Effect.runSync(makeSyncEngine({ queries, mutations }));
 
   const unknownQuery = Effect.runSync(
-    Effect.flip(engine.createTopic("missing" as never, [] as never)),
+    Effect.flip(engine.subscribe({ name: "missing", params: [] } as never, () => {}, "a")),
   );
   expect(unknownQuery).toBeInstanceOf(UnknownQueryError);
   expect(unknownQuery.message).toBe("Unknown query: missing");
@@ -447,7 +485,7 @@ test("fails with tagged errors for unknown names and missing ids", () => {
   expect(unknownMutation).toBeInstanceOf(UnknownMutationError);
   expect(unknownMutation.message).toBe("Unknown mutation: missing");
 
-  const topic = Effect.runSync(engine.createTopic("value", []));
+  const topic: Topic<"value", []> = { name: "value", params: [] };
   expect(Effect.runSync(Effect.flip(engine.subscribe(topic, () => {})))).toBeInstanceOf(
     MissingSubscriptionIdError,
   );
@@ -470,7 +508,7 @@ test.each(dedupeCases)("dedupes %s values by structural equality", (_name, same,
   };
   const mutations = { touch: { tables: toTables(["value"]), run: () => Effect.void } };
   const engine = Effect.runSync(makeSyncEngine({ queries, mutations }));
-  const topic = Effect.runSync(engine.createTopic("value", []));
+  const topic: Topic<"value", []> = { name: "value", params: [] };
   const events: unknown[] = [];
   Effect.runSync(engine.subscribe(topic, ({ value }) => events.push(value), "a"));
 
@@ -495,7 +533,7 @@ test("delivers an in-place mutated query result", () => {
     },
   };
   const engine = Effect.runSync(makeSyncEngine({ queries, mutations }));
-  const topic = Effect.runSync(engine.createTopic("rows", []));
+  const topic: Topic<"rows", []> = { name: "rows", params: [] };
   const seen: number[] = [];
   Effect.runSync(engine.subscribe(topic, ({ value }) => seen.push(value.length), "a"));
 
@@ -512,7 +550,7 @@ test("dedupes class instance values despite the clone losing the prototype", () 
   };
   const mutations = { touch: { tables: toTables(["point"]), run: () => Effect.void } };
   const engine = Effect.runSync(makeSyncEngine({ queries, mutations }));
-  const topic = Effect.runSync(engine.createTopic("point", []));
+  const topic: Topic<"point", []> = { name: "point", params: [] };
   const events: unknown[] = [];
   Effect.runSync(engine.subscribe(topic, (event) => events.push(event), "a"));
   Effect.runSync(engine.sync("touch", []));
@@ -524,7 +562,7 @@ test("listener values and engine inputs are readonly while topics stay reusable"
     rows: { tables: toTables(["rows"]), run: () => Effect.succeed([{ id: 1 }]) },
   };
   const engine = Effect.runSync(makeSyncEngine({ queries, mutations: {} }));
-  const topic = Effect.runSync(engine.createTopic("rows", []));
+  const topic: Topic<"rows", []> = { name: "rows", params: [] };
 
   // Compile-time checks only; never called.
   const readonlyChecks = (

@@ -7,7 +7,7 @@ Minimal engine for synchronizing query subscribers after mutations.
 ```ts
 import { Context, Effect } from "effect";
 import { syncEngineLayer, toTables } from "@do-sync-engine/core";
-import type { Mutation, Query, SyncEngine } from "@do-sync-engine/core";
+import type { Mutation, Query, SyncEngine, Topic } from "@do-sync-engine/core";
 
 // Queries and mutations return Effects. Declare the error (E) and service (R) types
 // as the last two parameters; both default to `never`.
@@ -40,8 +40,8 @@ const EngineLive = syncEngineLayer(Engine, {
 const program = Effect.gen(function* () {
   const engine = yield* Engine;
 
-  // Create a canonical topic, then subscribe one or more listeners to it.
-  const topic = yield* engine.createTopic("allTodos", []);
+  // Subscribe one or more listeners to a topic `{ name, params }`.
+  const topic: Topic<"allTodos", []> = { name: "allTodos", params: [] };
   const listener = ({ topic, value }) => {
     console.log(topic.name, value);
   };
@@ -62,11 +62,13 @@ const program = Effect.gen(function* () {
 
 Every engine method returns an `Effect`. Failures are typed: `UnknownQueryError`, `UnknownMutationError`, `MissingSubscriptionIdError` (all `Schema.TaggedError`), plus the `E` of the query or mutation that failed. A throw inside `run` is a defect, not a typed failure. `sync` stops at the first failing query. `subscriptions` returns a readonly array of readonly `{ id, topic, listener }` records.
 
+`restore(topic, listener, id)` registers a subscription without running the query or firing `listener` — useful when rehydrating already-synced connections after Durable Object hibernation. The next matching `sync` delivers the updated result.
+
 A `Topic` contains the query `name` and `params`. Do not mutate topic params after creating a topic. Structurally equivalent topic objects share listeners, including across serialization boundaries; subscribing with a different topic object with equivalent parameters addresses the same subscription.
 
 Delivery is deduplicated per listener object: the engine stores an `ohash` digest of the last event sent to each listener in a `WeakMap`, and `sync` skips listeners whose last digest equals the new event's digest. The digest is taken when the event is published, so queries may return live objects that mutations change in place; hashing costs time proportional to the result size, once per published event. Limit: `ohash` hashes functions by source text, not captured state, so two function values with the same source but different closures share a digest and the update is skipped. Do not put closures that carry changing state in query results. Listeners receive the original event, so do not mutate event values. `subscribe` always delivers the current value and records it, so the next unchanged `sync` is not re-sent. Entries disappear when the listener is garbage-collected.
 
-`ListenerEvent` is `ReadonlyDeep` (from `type-fest`): listeners receive `value` as a deeply readonly type, so mutating it fails to compile; `topic` keeps its type and can be passed back to `subscribe`, `unsubscribe` and `subscriptions`. The check is type-only; casts and untyped JavaScript bypass it.
+`ListenerEvent` is `ReadonlyDeep` (from `type-fest`): listeners receive `value` as a deeply readonly type, so mutating it fails to compile; `topic` keeps its type and can be passed back to `subscribe`, `restore`, `unsubscribe` and `subscriptions`. The check is type-only; casts and untyped JavaScript bypass it.
 
 For full deduplication, use one listener object per topic: a listener subscribed to several topics keeps a single last event, so alternating topics can cause re-sends (never missed updates). The same listener subscribed twice to one topic under different IDs receives each event once.
 

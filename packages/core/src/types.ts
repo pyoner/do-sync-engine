@@ -66,10 +66,7 @@ export type ListenerEvent<T extends Topic = Topic, V = Any> = {
   readonly value: ReadonlyDeep<V>;
 };
 
-export type Listener<
-  E extends ListenerEvent = ListenerEvent,
-  Properties extends object = object,
-> = ((event: E) => void) & Properties;
+export type Listener<E extends ListenerEvent = ListenerEvent> = (event: E) => void;
 
 export type ListenerEvents<Q extends QueryRecord> = {
   [Name in StringKey<Q>]: ListenerEvent<Topic<Name, OpParams<Q[Name]>>, OpResult<Q[Name]>>;
@@ -92,11 +89,11 @@ export type Subscription<
   readonly listener: L;
 };
 
-export type Subscriptions<Id, Q extends QueryRecord, Properties extends object = object> = {
+export type Subscriptions<Id, Q extends QueryRecord> = {
   [Name in StringKey<Q>]: Subscription<
     Id,
     Topic<Name, OpParams<Q[Name]>>,
-    Listener<ListenerEvent<Topic<Name, OpParams<Q[Name]>>, OpResult<Q[Name]>>, Properties>
+    Listener<ListenerEvent<Topic<Name, OpParams<Q[Name]>>, OpResult<Q[Name]>>>
   >;
 }[StringKey<Q>];
 
@@ -104,16 +101,12 @@ export type SyncEngineOptions<
   Id,
   Queries extends QueryRecord = QueryRecord,
   Mutations extends MutationRecord = MutationRecord,
-  ListenerProperties extends object = object,
 > = {
   readonly queries: Queries;
   readonly mutations: Mutations;
   readonly createId?: <Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
     topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
   ) => Id;
 };
 
@@ -121,28 +114,26 @@ export interface SyncEngine<
   Id,
   Queries extends QueryRecord = QueryRecord,
   Mutations extends MutationRecord = MutationRecord,
-  ListenerProperties extends object = object,
 > {
-  createTopic<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    name: Name,
-    params: Params,
-  ): Effect.Effect<Topic<Name, Params>, UnknownQueryError>;
-
   subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
     topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
   ): Effect.Effect<Id, UnknownQueryError | MissingSubscriptionIdError | OpError<Queries[Name]>>;
   subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
     topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
     id: Id,
   ): Effect.Effect<Id, UnknownQueryError | OpError<Queries[Name]>>;
+
+  restore<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
+  ): Effect.Effect<Id, UnknownQueryError | MissingSubscriptionIdError>;
+  restore<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
+    id: Id,
+  ): Effect.Effect<Id, UnknownQueryError>;
 
   unsubscribe(id: Id): Effect.Effect<void>;
   unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
@@ -151,10 +142,7 @@ export interface SyncEngine<
   ): Effect.Effect<void>;
   unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
     topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
   ): Effect.Effect<void>;
 
   sync<Name extends StringKey<Mutations>, Params extends OpParams<Mutations[Name]>>(
@@ -168,7 +156,7 @@ export interface SyncEngine<
     | OpError<Queries[StringKey<Queries>]>
   >;
 
-  subscriptions(): Effect.Effect<ReadonlyArray<Subscriptions<Id, Queries, ListenerProperties>>>;
+  subscriptions(): Effect.Effect<ReadonlyArray<Subscriptions<Id, Queries>>>;
   subscriptions<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
     topic: Topic<Name, Params>,
   ): Effect.Effect<
@@ -176,7 +164,7 @@ export interface SyncEngine<
       Subscription<
         Id,
         Topic<Name, Params>,
-        Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>, ListenerProperties>
+        Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>
       >
     >
   >;

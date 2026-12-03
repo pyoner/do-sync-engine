@@ -21,9 +21,11 @@ sync.disconnect();
 sync[Symbol.dispose](); // close the socket and stop the store
 ```
 
-`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection failure. Query results in `context.topics` and in the `synced` event are typed deeply readonly (`ReadonlyDeep`), so mutating them fails to compile; the check is type-only.
+Pass `{ url, codec }` to use a custom wire `Codec` matching the server's `DurableObjectWebSocket` (defaults to `jsonCodec`).
 
-When the server closes the socket with code `4000` (the Durable Object woke from hibernation and lost the session), the store reconnects without leaving `ready`. Results in `context.topics` stay, it emits `reconnecting` and then `opened`, subscribes to the current topics again and resends syncs that had no reply (the server never applied them). `transport` is `null` until the new socket opens; commands sent in the meantime are queued. If the new socket fails, the store emits `closed` and goes `disconnected` as usual. Other close codes never trigger a resend, because the server may have applied the sync.
+`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection or server error. Query results in `context.topics` and in the `synced` event are typed deeply readonly (`ReadonlyDeep`), so mutating them fails to compile; the check is type-only.
+
+Because `@do-sync-engine/durable-object-websocket` persists subscriptions via the WebSocket Hibernation API, the WebSocket stays open across Durable Object hibernation — no reconnect or resubscribe is needed.
 
 ## Development
 

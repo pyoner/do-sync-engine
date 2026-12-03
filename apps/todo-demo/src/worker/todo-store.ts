@@ -90,7 +90,7 @@ export class TodoStore extends DurableObjectWebSocket<Env, TodoQueries, TodoMuta
       Effect.suspend(() => {
         ctx.storage.sql.exec(SCHEMA);
         const storage = new DurableObjectSqlStorage(ctx.storage.sql);
-        return makeSyncEngine<WebSocket, TodoQueries, TodoMutations, Disposable>({
+        return makeSyncEngine<WebSocket, TodoQueries, TodoMutations>({
           queries: createQueries(storage),
           mutations: createMutations(storage),
         });

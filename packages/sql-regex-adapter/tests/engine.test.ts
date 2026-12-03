@@ -3,7 +3,14 @@ import { DatabaseSync } from "node:sqlite";
 import { Effect } from "effect";
 import { createAdapter, type SqlAdapterError, type SqlRow } from "../src/index.ts";
 import { makeSyncEngine, toTables } from "@do-sync-engine/core";
-import type { Listener, ListenerEvent, Mutation, Query, SyncEngine } from "@do-sync-engine/core";
+import type {
+  Listener,
+  ListenerEvent,
+  Mutation,
+  Query,
+  SyncEngine,
+  Topic,
+} from "@do-sync-engine/core";
 
 function captureEvents() {
   const events: ListenerEvent[] = [];
@@ -76,19 +83,8 @@ describe("SyncEngine topics and events", () => {
     storage.close();
   });
 
-  test("creates topics", async () => {
-    const first = Effect.runSync(engine.createTopic("allUsers", []));
-    const equivalent = Effect.runSync(engine.createTopic("allUsers", []));
-    const changedParams = Effect.runSync(engine.createTopic("userById", [1]));
-    const changedName = Effect.runSync(engine.createTopic("postsOnly", []));
-
-    expect(first).toEqual({ name: "allUsers", params: [] });
-    expect(equivalent).toEqual(first);
-    expect(changedParams).not.toEqual(first);
-    expect(changedName).not.toEqual(first);
-  });
   test("sync runs matching topics once and fans out the same event", async () => {
-    const topic = Effect.runSync(engine.createTopic("allUsers", []));
+    const topic: Topic<"allUsers", []> = { name: "allUsers", params: [] };
     const first = captureEvents();
     const second = captureEvents();
     Effect.runSync(engine.subscribe(topic, first.listener));
@@ -127,8 +123,8 @@ describe("SyncEngine topics and events", () => {
         createId: () => crypto.randomUUID(),
       }),
     );
-    const topic = Effect.runSync(engine.createTopic("trackedUserById", [2]));
-    const postsTopic = Effect.runSync(engine.createTopic("trackedPosts", []));
+    const topic: Topic<"trackedUserById", [number]> = { name: "trackedUserById", params: [2] };
+    const postsTopic: Topic<"trackedPosts", []> = { name: "trackedPosts", params: [] };
     const captured = captureEvents();
     Effect.runSync(engine.subscribe(topic, captured.listener));
     Effect.runSync(engine.subscribe(postsTopic, captured.listener));
@@ -165,14 +161,15 @@ describe("SyncEngine topics and events", () => {
     );
     Effect.runSync(engine.sync("insertUser", ["charlie"]));
     expect(queryRuns).toBe(0);
-    const failingTopic = Effect.runSync(engine.createTopic("failingQuery", []));
+    const failingTopic: Topic<"failingQuery", []> = { name: "failingQuery", params: [] };
 
     expect(Effect.runSync(Effect.flip(engine.subscribe(failingTopic, noopPublish)))).toBeInstanceOf(
       Error,
     );
   });
+
   test("duplicate listeners follow EventTarget semantics", async () => {
-    const topic = Effect.runSync(engine.createTopic("allUsers", []));
+    const topic: Topic<"allUsers", []> = { name: "allUsers", params: [] };
     const first = captureEvents();
     const second = captureEvents();
     const firstId = Effect.runSync(engine.subscribe(topic, first.listener));
@@ -189,7 +186,7 @@ describe("SyncEngine topics and events", () => {
   });
 
   test("removes topics after their final listener unsubscribes", async () => {
-    const topic = Effect.runSync(engine.createTopic("allUsers", []));
+    const topic: Topic<"allUsers", []> = { name: "allUsers", params: [] };
     const first = captureEvents();
     const second = captureEvents();
     Effect.runSync(engine.subscribe(topic, first.listener));
@@ -232,7 +229,7 @@ describe("SyncEngine topics and events", () => {
         createId: () => crypto.randomUUID(),
       }),
     );
-    const topic = Effect.runSync(engine.createTopic("synchronousQuery", []));
+    const topic: Topic<"synchronousQuery", []> = { name: "synchronousQuery", params: [] };
     Effect.runSync(engine.subscribe(topic, () => calls.push("listener")));
 
     Effect.runSync(engine.sync("synchronousMutation", []));
@@ -241,7 +238,7 @@ describe("SyncEngine topics and events", () => {
   });
 
   test("allows asynchronous listeners without delaying sync", async () => {
-    const topic = Effect.runSync(engine.createTopic("allUsers", []));
+    const topic: Topic<"allUsers", []> = { name: "allUsers", params: [] };
     let completed = false;
     Effect.runSync(
       engine.subscribe(topic, async () => {

@@ -19,7 +19,6 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./service": "./src/service.ts",
     "./protocol": "./src/protocol.ts",
     "./package.json": "./package.json"
   },
@@ -28,10 +27,6 @@
       ".": {
         "types": "./dist/index.d.mts",
         "default": "./dist/index.mjs"
-      },
-      "./service": {
-        "types": "./dist/service.d.mts",
-        "default": "./dist/service.mjs"
       },
       "./protocol": {
         "types": "./dist/protocol.d.mts",
@@ -49,8 +44,7 @@
     "prepublishOnly": "vp run build"
   },
   "dependencies": {
-    "@do-sync-engine/core": "workspace:*",
-    "capnweb": "catalog:"
+    "@do-sync-engine/core": "workspace:*"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "catalog:",

@@ -1,9 +1,12 @@
 import { env, exports } from "cloudflare:workers";
 import { evictDurableObject } from "cloudflare:test";
-import { newWebSocketRpcSession, RpcStub } from "capnweb";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createSyncStore } from "@do-sync-engine/xstate-store";
-import type { Service } from "@do-sync-engine/durable-object-websocket";
+import {
+  jsonCodec,
+  type ClientMessage,
+  type ServerMessage,
+} from "@do-sync-engine/durable-object-websocket/protocol";
 import type { Topics } from "@do-sync-engine/core";
 import type { TodoMutations, TodoQueries, TodoSummary } from "../src/todo-protocol.ts";
 
@@ -37,7 +40,8 @@ function waitForContext(store: StoreView, predicate: (context: StoreContext) => 
   );
   return promise;
 }
-describe("TodoStore Capnweb WebSocket transport", () => {
+
+describe("TodoStore WebSocket transport", () => {
   it("subscribes allTodos, adds a unique todo, observes it, and cleans up", async () => {
     const response = await exports.default.fetch(
       new Request("https://example.com/api/todos", { headers: { Upgrade: "websocket" } }),
@@ -45,64 +49,67 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     expect(response.status).toBe(101);
     const socket = response.webSocket!;
     socket.accept();
-    const client = newWebSocketRpcSession<Service<TodoQueries, TodoMutations>>(socket);
+
+    const received: Array<ServerMessage<TodoQueries>> = [];
+    const waiters = new Set<(message: ServerMessage<TodoQueries>) => void>();
+    socket.addEventListener("message", ({ data }) => {
+      const message = jsonCodec.decode(String(data)) as ServerMessage<TodoQueries>;
+      received.push(message);
+      for (const waiter of [...waiters]) waiter(message);
+    });
+
+    const send = (message: ClientMessage<TodoQueries, TodoMutations>) => {
+      socket.send(jsonCodec.encode(message));
+    };
+    const waitFor = (
+      predicate: (message: ServerMessage<TodoQueries>) => boolean,
+    ): Promise<ServerMessage<TodoQueries>> => {
+      const existing = received.find(predicate);
+      if (existing !== undefined) return Promise.resolve(existing);
+      return new Promise((resolve) => {
+        const waiter = (message: ServerMessage<TodoQueries>) => {
+          if (!predicate(message)) return;
+          waiters.delete(waiter);
+          resolve(message);
+        };
+        waiters.add(waiter);
+      });
+    };
 
     try {
-      const topic = await client.createTopic("allTodos", []);
-      if (topic instanceof Error) throw topic;
+      const topic: Topics<TodoQueries> = { name: "allTodos", params: [] };
+      send({ _tag: "Subscribe", id: "s1", topic });
+      await waitFor((m) => m._tag === "Ack" && m.id === "s1");
 
-      const events: Array<{ value: TodoSummary[] }> = [];
-      const waiters = new Set<() => void>();
-      const listener = (event: { value: TodoSummary[] }) => {
-        events.push(event);
-        for (const waiter of [...waiters]) waiter();
-      };
-
-      const waitFor = (predicate: () => boolean): Promise<void> => {
-        if (predicate()) return Promise.resolve();
-        return new Promise<void>((resolve) => {
-          const check = () => {
-            if (!predicate()) return;
-            waiters.delete(check);
-            resolve();
-          };
-          waiters.add(check);
-        });
-      };
-
-      const listenerStub = new RpcStub(listener);
-      let subscribeResult: void | Error;
-      try {
-        subscribeResult = await client.subscribe(topic as never, listenerStub as never);
-      } finally {
-        listenerStub[Symbol.dispose]();
-      }
-      if (subscribeResult instanceof Error) throw subscribeResult;
-      expect(subscribeResult).toBeUndefined();
-
-      await waitFor(() => events.length >= 1);
       const uniqueTitle = `round-trip-${crypto.randomUUID()}`;
-      const syncResult = await client.sync("addTodo", [uniqueTitle]);
-      expect(syncResult).toBeUndefined();
+      send({ _tag: "Sync", id: "m1", mutation: "addTodo", params: [uniqueTitle] });
+      await waitFor((m) => m._tag === "Ack" && m.id === "m1");
 
-      await waitFor(() => events.some((e) => e.value.some((todo) => todo.title === uniqueTitle)));
-
-      const added = events.flatMap((e) => e.value).find((todo) => todo.title === uniqueTitle);
+      const addedUpdate = await waitFor(
+        (m) =>
+          m._tag === "Update" &&
+          m.topic.name === "allTodos" &&
+          m.value.some((todo) => todo.title === uniqueTitle),
+      );
+      expect(addedUpdate._tag).toBe("Update");
+      const added =
+        addedUpdate._tag === "Update"
+          ? addedUpdate.value.find((todo) => todo.title === uniqueTitle)
+          : undefined;
       expect(added).toBeDefined();
 
       if (added !== undefined) {
-        await client.sync("deleteTodo", [added.id]);
-        await waitFor(
-          () =>
-            events.length > 0 &&
-            !events[events.length - 1]!.value.some((todo) => todo.title === uniqueTitle),
+        send({ _tag: "Sync", id: "m2", mutation: "deleteTodo", params: [added.id] });
+        await waitFor((m) => m._tag === "Ack" && m.id === "m2");
+        const updates = received.filter((m) => m._tag === "Update");
+        expect(updates[updates.length - 1]?.value.some((todo) => todo.title === uniqueTitle)).toBe(
+          false,
         );
       }
 
-      const unsubResult = await client.unsubscribe(topic);
-      expect(unsubResult).toBeUndefined();
+      send({ _tag: "Unsubscribe", id: "u1", topic });
+      await waitFor((m) => m._tag === "Ack" && m.id === "u1");
     } finally {
-      client[Symbol.dispose]();
       socket.close();
     }
   });
@@ -224,8 +231,7 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     }
   });
 
-  it("keeps results and resubscribes after the Durable Object hibernates", async () => {
-    // Each construction opens a real socket to the Worker, so the store can reconnect.
+  it("keeps the same WebSocket and receives updates after the Durable Object hibernates", async () => {
     const created: LiveWebSocket[] = [];
     class LiveWebSocket extends EventTarget {
       static CONNECTING = 0;
@@ -290,12 +296,12 @@ describe("TodoStore Capnweb WebSocket transport", () => {
         seen.push([context.status, Array.isArray(context.topics[resultsKey])]),
       );
       await evictDurableObject(env.TODO_STORE.getByName("default"));
-      // This sync wakes the object, which closes the old socket with 4000.
+      // This sync wakes the object; the existing socket stays open and receives the update.
       client.sync("addTodo", [title]);
       const { topics } = await waitForContext(client.store, ({ topics }) => hasTitle(topics));
       watch.unsubscribe();
 
-      expect(created).toHaveLength(2);
+      expect(created).toHaveLength(1);
       expect(seen.length).toBeGreaterThan(0);
       expect(seen.every(([status, hasResults]) => status === "ready" && hasResults)).toBe(true);
       const added = (topics[resultsKey] as TodoSummary[]).filter((todo) => todo.title === title);

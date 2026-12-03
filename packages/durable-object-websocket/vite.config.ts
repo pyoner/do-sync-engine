@@ -5,7 +5,6 @@ export default defineConfig({
   pack: {
     entry: {
       index: "src/index.ts",
-      service: "src/service.ts",
       protocol: "src/protocol.ts",
     },
     exports: {
@@ -22,7 +21,7 @@ export default defineConfig({
         );
       },
     },
-    deps: { neverBundle: ["@do-sync-engine/core", "cloudflare:workers", "capnweb"] },
+    deps: { neverBundle: ["@do-sync-engine/core", "cloudflare:workers"] },
   },
   lint: { options: { typeAware: true, typeCheck: true } },
   fmt: {},
@@ -38,6 +37,7 @@ export default defineConfig({
               compatibilityDate: "2026-07-28",
               durableObjects: {
                 FIXTURE_SYNC_OBJECT: { className: "FixtureSyncObject", useSQLite: true },
+                CUSTOM_CODEC_OBJECT: { className: "CustomCodecSyncObject", useSQLite: true },
               },
             },
           }),
