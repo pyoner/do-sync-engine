@@ -1,7 +1,7 @@
 import { makeSyncEngine } from "@do-sync-engine/core";
 import { Effect } from "effect";
 import { DurableObjectWebSocket } from "@do-sync-engine/durable-object-websocket";
-import type { TodoMutations, TodoQueries } from "../todo-protocol";
+import { todoProtocol, type TodoMutations, type TodoQueries } from "../todo-protocol";
 import { DurableObjectSqlStorage } from "./storage";
 
 const SCHEMA = `
@@ -82,11 +82,13 @@ function createMutations(storage: DurableObjectSqlStorage): TodoMutations {
     },
   };
 }
-export class TodoStore extends DurableObjectWebSocket<Env, TodoQueries, TodoMutations> {
+
+export class TodoStore extends DurableObjectWebSocket<Env, typeof todoProtocol> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(
       ctx,
       env,
+      todoProtocol,
       Effect.suspend(() => {
         ctx.storage.sql.exec(SCHEMA);
         const storage = new DurableObjectSqlStorage(ctx.storage.sql);

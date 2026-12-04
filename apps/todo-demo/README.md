@@ -71,6 +71,7 @@ vp run todo-demo#deploy
 
 ## Project layout
 
+- [`src/todo-protocol.ts`](./src/todo-protocol.ts) — Shared schema-first protocol contract (`createProtocol`) for client and Worker.
 - [`src/App.svelte`](./src/App.svelte) — Todo UI, layout, and sync-store wiring.
 - [`src/main.ts`](./src/main.ts) — Client entry point.
 - [`src/worker/index.ts`](./src/worker/index.ts) — Worker fetch handler and Durable Object export.

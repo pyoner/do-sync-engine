@@ -1,21 +1,39 @@
-import type { Mutation, Query } from "@do-sync-engine/core";
-import type { MutationMetadata } from "@do-sync-engine/sql-regex-adapter";
+import { Schema } from "effect";
+import {
+  createProtocol,
+  type ProtocolMutations,
+  type ProtocolQueries,
+} from "@do-sync-engine/durable-object-websocket/protocol";
+
 export const TODO_WS_PATH = "/api/todos";
-export type Todo = {
-  id: number;
-  title: string;
-  completed: number;
-  created_at: number;
-};
-export type TodoSummary = Pick<Todo, "id" | "title" | "completed">;
-export type TodoQueries = {
-  allTodos: Query<[], Todo[]>;
-  incompleteTodos: Query<[], TodoSummary[]>;
-  completedTodos: Query<[], TodoSummary[]>;
-};
-export type TodoMutations = {
-  addTodo: Mutation<[string], MutationMetadata>;
-  toggleTodo: Mutation<[number], MutationMetadata>;
-  deleteTodo: Mutation<[number], MutationMetadata>;
-  clearCompleted: Mutation<[], MutationMetadata>;
-};
+
+export const TodoSummarySchema = Schema.Struct({
+  id: Schema.Number,
+  title: Schema.String,
+  completed: Schema.Number,
+});
+
+export const TodoSchema = Schema.Struct({
+  ...TodoSummarySchema.fields,
+  created_at: Schema.Number,
+});
+
+export type Todo = typeof TodoSchema.Type;
+export type TodoSummary = typeof TodoSummarySchema.Type;
+
+export const todoProtocol = createProtocol({
+  queries: {
+    allTodos: { result: Schema.Array(TodoSchema) },
+    incompleteTodos: { result: Schema.Array(TodoSummarySchema) },
+    completedTodos: { result: Schema.Array(TodoSummarySchema) },
+  },
+  mutations: {
+    addTodo: { params: Schema.Tuple([Schema.String]) },
+    toggleTodo: { params: Schema.Tuple([Schema.Number]) },
+    deleteTodo: { params: Schema.Tuple([Schema.Number]) },
+    clearCompleted: {},
+  },
+});
+
+export type TodoQueries = ProtocolQueries<typeof todoProtocol>;
+export type TodoMutations = ProtocolMutations<typeof todoProtocol>;

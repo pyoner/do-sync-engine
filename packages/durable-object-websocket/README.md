@@ -1,20 +1,43 @@
 # @do-sync-engine/durable-object-websocket
 
-WebSocket transport that connects browsers to a Cloudflare Durable Object running `@do-sync-engine/core`. Extend `DurableObjectWebSocket` on the server; clients exchange typed JSON (or custom codec) messages over WebSocket and stay connected across Durable Object hibernation.
+WebSocket transport that connects browsers to a Cloudflare Durable Object running `@do-sync-engine/core`. Define a schema-first protocol once with `createProtocol()`; Effect v4 canonical JSON codecs (`Schema.toCodecJson`) validate and serialize messages (including `Date`, `BigInt`, `URL`, `Option`, and custom schemas) on both ends and across Durable Object hibernation.
 
 ## Usage
 
-Extend `DurableObjectWebSocket` and pass it an `Effect` that builds a `SyncEngine` (see `makeSyncEngine`). The effect runs once, synchronously, in the constructor, so any services it needs must already be provided. Wrap setup that touches storage (such as `CREATE TABLE`) in `Effect.suspend` or `Effect.gen` so it runs when the effect runs.
+Define a shared protocol contract (safe for both Worker and browser):
+
+```ts
+import { Schema } from "effect";
+import { createProtocol } from "@do-sync-engine/durable-object-websocket/protocol";
+
+export const Todo = Schema.Struct({
+  id: Schema.Number,
+  title: Schema.String,
+});
+
+export const todoProtocol = createProtocol({
+  queries: {
+    allTodos: { result: Schema.Array(Todo) }, // params defaults to []
+  },
+  mutations: {
+    addTodo: { params: Schema.Tuple([Schema.String]) },
+  },
+});
+```
+
+Extend `DurableObjectWebSocket` and pass the protocol plus an `Effect` that builds a `SyncEngine` (see `makeSyncEngine`). The effect runs once, synchronously, in the constructor, so any services it needs must already be provided. Wrap setup that touches storage (such as `CREATE TABLE`) in `Effect.suspend` or `Effect.gen` so it runs when the effect runs.
 
 ```ts
 import { makeSyncEngine } from "@do-sync-engine/core";
 import { DurableObjectWebSocket } from "@do-sync-engine/durable-object-websocket";
+import { todoProtocol } from "./todo-protocol";
 
-export class TodoStore extends DurableObjectWebSocket<Env, Queries, Mutations> {
+export class TodoStore extends DurableObjectWebSocket<Env, typeof todoProtocol> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(
       ctx,
       env,
+      todoProtocol,
       makeSyncEngine({ queries: createQueries(ctx), mutations: createMutations(ctx) }),
     );
   }
@@ -26,12 +49,10 @@ export default {
 } satisfies ExportedHandler<Env>;
 ```
 
-Pass `{ codec }` as the optional 4th argument to `super(...)` to customize wire serialization (defaults to `jsonCodec`).
-
 Bind the class as a Durable Object in `wrangler.jsonc`. Non-WebSocket requests to the object get a `400` response.
 
-- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket`, `jsonCodec`, and protocol types.
-- `@do-sync-engine/durable-object-websocket/protocol` — `jsonCodec`, `Codec`, and message types, with no runtime dependencies (safe for browser bundles).
+- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket`, `createProtocol`, `InvalidMessageError`, and protocol types.
+- `@do-sync-engine/durable-object-websocket/protocol` — `createProtocol`, `InvalidMessageError`, and message/protocol types (safe for browser bundles; depends on `effect` and `@do-sync-engine/core`).
 
 ### Protocol
 
@@ -51,7 +72,7 @@ Queries and mutations run synchronously: an effect that suspends asynchronously 
 
 ### Hibernation
 
-Sockets use the [WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) and persist each socket's subscribed topics via `ws.serializeAttachment()` (subject to Cloudflare's 2 KB per-socket attachment limit). When the Durable Object wakes from hibernation, the constructor restores subscriptions into the engine silently without running queries or closing sockets — connected clients stay online and receive future updates on the same WebSocket.
+Sockets use the [WebSocket Hibernation API](https://developers.cloudflare.com/durable-objects/best-practices/websockets/) and persist each socket's subscribed topics via `ws.serializeAttachment()` encoded with the protocol's canonical JSON codecs (subject to Cloudflare's 2 KB per-socket attachment limit). When the Durable Object wakes from hibernation, the constructor restores subscriptions into the engine silently without running queries or closing sockets — connected clients stay online and receive future updates on the same WebSocket.
 
 Subclasses that override `fetch`, `webSocketMessage`, `webSocketClose` or `webSocketError` must call `super`.
 

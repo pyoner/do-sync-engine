@@ -1,13 +1,17 @@
 # @do-sync-engine/xstate-store
 
-Client-side store for `@do-sync-engine`. `createSyncStore()` connects to a Durable Object over WebSocket and keeps an [XState Store](https://stately.ai/docs/xstate-store) in sync with live query results, so UI frameworks can read server state like any other store.
+Client-side store for `@do-sync-engine`. `createSyncStore()` connects to a Durable Object over WebSocket using a shared `createProtocol()` contract and keeps an [XState Store](https://stately.ai/docs/xstate-store) in sync with live query results, so UI frameworks can read server state like any other store.
 
 ## Usage
 
 ```ts
 import { createSyncStore } from "@do-sync-engine/xstate-store";
+import { todoProtocol } from "./todo-protocol";
 
-const sync = createSyncStore<Queries, Mutations>({ url: "wss://example.com/api/todos" });
+const sync = createSyncStore({
+  url: "wss://example.com/api/todos",
+  protocol: todoProtocol,
+});
 
 sync.store.subscribe((snapshot) => console.log(snapshot.context.status, snapshot.context.topics));
 
@@ -21,9 +25,9 @@ sync.disconnect();
 sync[Symbol.dispose](); // close the socket and stop the store
 ```
 
-Pass `{ url, codec }` to use a custom wire `Codec` matching the server's `DurableObjectWebSocket` (defaults to `jsonCodec`).
+Query/mutation types and wire codecs are derived from `protocol` (`Schema.toCodecJson`), so no manual type arguments are needed and domain types (`Date`, `BigInt`, `URL`, `Option`, etc.) round-trip automatically.
 
-`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection or server error. Query results in `context.topics` and in the `synced` event are typed deeply readonly (`ReadonlyDeep`), so mutating them fails to compile; the check is type-only.
+`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection, decode, or server error. Query results in `context.topics` and in the `synced` event are typed deeply readonly (`ReadonlyDeep`), so mutating them fails to compile; the check is type-only.
 
 Because `@do-sync-engine/durable-object-websocket` persists subscriptions via the WebSocket Hibernation API, the WebSocket stays open across Durable Object hibernation — no reconnect or resubscribe is needed.
 

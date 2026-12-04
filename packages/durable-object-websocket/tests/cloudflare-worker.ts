@@ -3,45 +3,42 @@ declare global {
   namespace Cloudflare {
     interface Env {
       FIXTURE_SYNC_OBJECT: DurableObjectNamespace<FixtureSyncObject>;
-      CUSTOM_CODEC_OBJECT: DurableObjectNamespace<CustomCodecSyncObject>;
     }
   }
 }
-import { Effect } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { makeSyncEngine, toTables } from "@do-sync-engine/core";
-import type { Mutation, Query } from "@do-sync-engine/core";
-import { DurableObjectWebSocket, type Codec } from "../src/index.ts";
+import {
+  createProtocol,
+  DurableObjectWebSocket,
+  type ProtocolMutations,
+  type ProtocolQueries,
+} from "../src/index.ts";
 
-export type FixtureQueries = {
-  counter: Query<[string], { key: string; value: number }>;
-  echoParams: Query<[bigint, undefined | null], { count: bigint; optional: undefined | null }>;
-};
-export type FixtureMutations = { increment: Mutation<[string, number], void> };
-
-/** Minimal custom codec preserving bigint and undefined inside JSON arrays/objects. */
-export const extendedCodec: Codec = {
-  encode: (value) =>
-    JSON.stringify(value, (_key, v) => {
-      if (typeof v === "bigint") return { __type: "bigint", value: v.toString() };
-      if (v === undefined) return { __type: "undefined" };
-      return v;
-    }),
-  decode: (raw) => {
-    const revive = (v: unknown): unknown => {
-      if (Array.isArray(v)) return v.map(revive);
-      if (v !== null && typeof v === "object") {
-        const record = v as Record<string, unknown>;
-        if (record.__type === "bigint" && typeof record.value === "string") {
-          return BigInt(record.value);
-        }
-        if (record.__type === "undefined") return undefined;
-        return Object.fromEntries(Object.entries(record).map(([k, val]) => [k, revive(val)]));
-      }
-      return v;
-    };
-    return revive(JSON.parse(raw));
+export const fixtureProtocol = createProtocol({
+  queries: {
+    counter: {
+      params: Schema.Tuple([Schema.String]),
+      result: Schema.Struct({ key: Schema.String, value: Schema.Number }),
+    },
+    echoParams: {
+      params: Schema.Tuple([Schema.BigInt, Schema.Date, Schema.Option(Schema.String)]),
+      result: Schema.Struct({
+        count: Schema.BigInt,
+        at: Schema.Date,
+        note: Schema.Option(Schema.String),
+      }),
+    },
   },
-};
+  mutations: {
+    increment: {
+      params: Schema.Tuple([Schema.String, Schema.Number]),
+    },
+  },
+});
+
+export type FixtureQueries = ProtocolQueries<typeof fixtureProtocol>;
+export type FixtureMutations = ProtocolMutations<typeof fixtureProtocol>;
 
 function createFixtureEngine(ctx: DurableObjectState) {
   return Effect.suspend(() => {
@@ -62,8 +59,9 @@ function createFixtureEngine(ctx: DurableObjectState) {
           })),
       },
       echoParams: {
-        tables: new Set(),
-        run: (count: bigint, optional: undefined | null) => Effect.succeed({ count, optional }),
+        tables: toTables(["counters"]),
+        run: (count: bigint, at: Date, note: Option.Option<string>) =>
+          Effect.succeed({ count, at, note }),
       },
     } satisfies FixtureQueries;
     const mutations = {
@@ -88,30 +86,15 @@ function createFixtureEngine(ctx: DurableObjectState) {
 
 export class FixtureSyncObject extends DurableObjectWebSocket<
   Cloudflare.Env,
-  FixtureQueries,
-  FixtureMutations
+  typeof fixtureProtocol
 > {
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
-    super(ctx, env, createFixtureEngine(ctx));
-  }
-}
-
-export class CustomCodecSyncObject extends DurableObjectWebSocket<
-  Cloudflare.Env,
-  FixtureQueries,
-  FixtureMutations
-> {
-  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
-    super(ctx, env, createFixtureEngine(ctx), { codec: extendedCodec });
+    super(ctx, env, fixtureProtocol, createFixtureEngine(ctx));
   }
 }
 
 export default {
   fetch(request: Request, env: Cloudflare.Env): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/custom") {
-      return env.CUSTOM_CODEC_OBJECT.getByName("default").fetch(request);
-    }
     return env.FIXTURE_SYNC_OBJECT.getByName("default").fetch(request);
   },
 };

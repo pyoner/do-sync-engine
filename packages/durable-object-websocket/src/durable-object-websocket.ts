@@ -2,49 +2,26 @@ import { DurableObject } from "cloudflare:workers";
 import { Array as Arr, Cause, Effect, Exit, Option, Predicate, Schema } from "effect";
 import type {
   Listener,
+  ListenerEvent,
   MutationRecord,
+  OpParams,
+  OpResult,
   QueryRecord,
-  SyncEngine,
+  StringKey,
   Topic,
 } from "@do-sync-engine/core";
-import { jsonCodec, type Codec, type ErrorMessage, type ServerMessage } from "./protocol";
+import {
+  InvalidMessageError,
+  type AnyProtocol,
+  type ErrorMessage,
+  type ProtocolMutations,
+  type ProtocolQueries,
+  type ServerMessage,
+} from "./protocol";
 
-const TopicSchema = Schema.Struct({
-  name: Schema.String,
-  params: Schema.Array(Schema.Unknown),
-});
-
-const ClientMessageSchema = Schema.Union([
-  Schema.TaggedStruct("Subscribe", {
-    id: Schema.optional(Schema.String),
-    topic: TopicSchema,
-  }),
-  Schema.TaggedStruct("Unsubscribe", {
-    id: Schema.optional(Schema.String),
-    topic: TopicSchema,
-  }),
-  Schema.TaggedStruct("Sync", {
-    id: Schema.optional(Schema.String),
-    mutation: Schema.String,
-    params: Schema.Array(Schema.Unknown),
-  }),
-]);
-
-const AttachmentSchema = Schema.Struct({
-  topics: Schema.Array(TopicSchema),
-});
-
-const RequestIdSchema = Schema.Struct({
-  id: Schema.String,
-});
-
-const decodeClientMessage = Schema.decodeUnknownEffect(ClientMessageSchema);
-const decodeAttachment = Schema.decodeUnknownOption(AttachmentSchema);
-const decodeRequestId = Schema.decodeUnknownOption(RequestIdSchema);
-
-class InvalidMessageError extends Schema.TaggedError<InvalidMessageError>()("InvalidMessageError", {
-  message: Schema.String,
-}) {}
+const decodeRequestId = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ id: Schema.String })),
+);
 
 class AttachmentError extends Schema.TaggedError<AttachmentError>()("AttachmentError", {
   message: Schema.String,
@@ -63,33 +40,68 @@ function toErrorMessage(cause: Cause.Cause<unknown>, id?: string): ErrorMessage 
   return id === undefined ? { _tag: "Error", tag, message } : { _tag: "Error", id, tag, message };
 }
 
-export interface DurableObjectWebSocketOptions {
-  readonly codec?: Codec;
+export interface TransportSyncEngine<
+  Id,
+  Queries extends QueryRecord = QueryRecord,
+  Mutations extends MutationRecord = MutationRecord,
+> {
+  subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
+    id: Id,
+  ): Effect.Effect<Id, unknown>;
+  restore<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+    listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
+    id: Id,
+  ): Effect.Effect<Id, unknown>;
+  unsubscribe(id: Id): Effect.Effect<void>;
+  unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+    id: Id,
+  ): Effect.Effect<void>;
+  sync<Name extends StringKey<Mutations>, Params extends OpParams<Mutations[Name]>>(
+    mutation: Name,
+    params: Params,
+  ): Effect.Effect<void, unknown>;
+  subscriptions(): Effect.Effect<
+    ReadonlyArray<{ readonly id: Id; readonly topic: Topic; readonly listener: Listener<never> }>
+  >;
+  subscriptions<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
+    topic: Topic<Name, Params>,
+  ): Effect.Effect<
+    ReadonlyArray<{
+      readonly id: Id;
+      readonly topic: Topic<Name, Params>;
+      readonly listener: Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>;
+    }>
+  >;
 }
 
 export abstract class DurableObjectWebSocket<
   Env,
-  Q extends QueryRecord,
-  M extends MutationRecord,
+  P extends AnyProtocol = AnyProtocol,
 > extends DurableObject<Env> {
-  readonly #engine: SyncEngine<WebSocket, Q, M>;
-  readonly #codec: Codec;
+  readonly #protocol: P;
+  readonly #engine: TransportSyncEngine<WebSocket, ProtocolQueries<P>, ProtocolMutations<P>>;
 
   protected constructor(
     ctx: DurableObjectState,
     env: Env,
-    engine: Effect.Effect<SyncEngine<WebSocket, Q, M>>,
-    options?: DurableObjectWebSocketOptions,
+    protocol: P,
+    engine: Effect.Effect<TransportSyncEngine<WebSocket, ProtocolQueries<P>, ProtocolMutations<P>>>,
   ) {
     super(ctx, env);
+    this.#protocol = protocol;
     this.#engine = Effect.runSync(engine);
-    this.#codec = options?.codec ?? jsonCodec;
 
     // Rehydrate subscriptions from hibernated sockets without running queries or closing sockets.
     for (const ws of ctx.getWebSockets()) {
-      const attachment = decodeAttachment(ws.deserializeAttachment());
-      if (Option.isNone(attachment)) continue;
-      for (const topic of attachment.value.topics) {
+      const topics = Effect.runSyncExit(
+        this.#protocol.decodeAttachment(ws.deserializeAttachment()),
+      );
+      if (Exit.isFailure(topics)) continue;
+      for (const topic of topics.value) {
         Effect.runSyncExit(this.#engine.restore(topic as never, this.#createListener(ws), ws));
       }
     }
@@ -117,19 +129,8 @@ export abstract class DurableObjectWebSocket<
           });
         }
 
-        const parsed = yield* Effect.try({
-          try: () => this.#codec.decode(raw),
-          catch: (cause) =>
-            new InvalidMessageError({
-              message: Predicate.isError(cause) ? cause.message : String(cause),
-            }),
-        });
-
-        requestId = Option.map(decodeRequestId(parsed), ({ id }) => id).pipe(Option.getOrUndefined);
-
-        const message = yield* decodeClientMessage(parsed).pipe(
-          Effect.mapError((error) => new InvalidMessageError({ message: error.message })),
-        );
+        const message = yield* this.#protocol.decodeClientMessage(raw);
+        requestId = message.id;
 
         switch (message._tag) {
           case "Subscribe": {
@@ -168,6 +169,9 @@ export abstract class DurableObjectWebSocket<
     );
 
     if (Exit.isFailure(exit)) {
+      if (requestId === undefined && Predicate.isString(raw)) {
+        requestId = Option.map(decodeRequestId(raw), ({ id }) => id).pipe(Option.getOrUndefined);
+      }
       this.#send(ws, toErrorMessage(exit.cause, requestId));
     }
   }
@@ -191,8 +195,17 @@ export abstract class DurableObjectWebSocket<
     return Effect.gen({ self: this }, function* () {
       const subscriptions = yield* this.#engine.subscriptions();
       const topics = subscriptions.filter(({ id }) => id === ws).map(({ topic }) => topic);
+      const attachment = yield* this.#protocol.encodeAttachment(topics as never).pipe(
+        Effect.mapError(
+          (cause) =>
+            new AttachmentError({
+              message: "Failed to persist WebSocket subscriptions",
+              cause,
+            }),
+        ),
+      );
       yield* Effect.try({
-        try: () => ws.serializeAttachment({ topics }),
+        try: () => ws.serializeAttachment(attachment),
         catch: (cause) =>
           new AttachmentError({
             message: "Failed to persist WebSocket subscriptions",
@@ -203,9 +216,15 @@ export abstract class DurableObjectWebSocket<
   }
 
   #send(ws: WebSocket, message: ServerMessage): void {
-    const encoded = this.#codec.encode(message);
+    const encoded = Effect.runSyncExit(this.#protocol.encodeServerMessage(message as never));
+    if (Exit.isFailure(encoded)) {
+      if (message._tag !== "Error") {
+        this.#send(ws, toErrorMessage(encoded.cause));
+      }
+      return;
+    }
     try {
-      ws.send(encoded);
+      ws.send(encoded.value);
     } catch {
       Effect.runSync(this.#engine.unsubscribe(ws));
     }

@@ -1,3 +1,4 @@
+import { Cause, Effect, Exit, Predicate } from "effect";
 import { createStoreLogic, type ExtractEvents, type Store } from "@xstate/store";
 import { hash } from "ohash";
 import type {
@@ -10,11 +11,11 @@ import type {
   Topic,
   Topics,
 } from "@do-sync-engine/core";
-import {
-  jsonCodec,
-  type ClientMessage,
-  type Codec,
-  type ServerMessage,
+import type {
+  AnyProtocol,
+  ClientMessage,
+  ProtocolMutations,
+  ProtocolQueries,
 } from "@do-sync-engine/durable-object-websocket/protocol";
 
 /** A query result as delivered to listeners: deeply readonly. */
@@ -64,16 +65,21 @@ export interface SyncStore<Q extends QueryRecord, M extends MutationRecord> {
   [Symbol.dispose]: () => void;
 }
 
-const toError = (cause: unknown) =>
-  cause instanceof Error ? cause : new Error(String(cause), { cause });
+const toError = (cause: unknown): Error =>
+  Predicate.isError(cause) ? cause : new Error(String(cause), { cause });
 
-export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>({
+const causeToError = (cause: Cause.Cause<unknown>): Error => toError(Cause.squash(cause));
+
+export function createSyncStore<P extends AnyProtocol>({
   url,
-  codec = jsonCodec,
+  protocol,
 }: {
   url: string;
-  codec?: Codec;
-}): SyncStore<Q, M> {
+  protocol: P;
+}): SyncStore<ProtocolQueries<P>, ProtocolMutations<P>> {
+  type Q = ProtocolQueries<P>;
+  type M = ProtocolMutations<P>;
+
   let socket: WebSocket | undefined;
   /** Active topic hash -> store.context.topics key. */
   const subscriptions = new Map<string, string>();
@@ -149,23 +155,26 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
   function send(message: ClientMessage<Q, M>) {
     const current = socket;
     if (current === undefined) return;
+    const encoded = Effect.runSyncExit(protocol.encodeClientMessage(message as never));
+    if (Exit.isFailure(encoded)) {
+      store.trigger.failed({ error: causeToError(encoded.cause) });
+      return;
+    }
     try {
-      current.send(codec.encode(message));
+      current.send(encoded.value);
     } catch (cause) {
       store.trigger.failed({ error: toError(cause) });
     }
   }
 
   function handleMessage(data: unknown) {
-    if (typeof data !== "string") return;
-    let message: ServerMessage<Q>;
-    try {
-      message = codec.decode(data) as ServerMessage<Q>;
-    } catch (cause) {
-      store.trigger.failed({ error: toError(cause) });
+    if (!Predicate.isString(data)) return;
+    const decoded = Effect.runSyncExit(protocol.decodeServerMessage(data));
+    if (Exit.isFailure(decoded)) {
+      store.trigger.failed({ error: causeToError(decoded.cause) });
       return;
     }
-    if (message === null || typeof message !== "object") return;
+    const message = decoded.value;
     switch (message._tag) {
       case "Update": {
         const key = subscriptions.get(hash(message.topic));

@@ -37,7 +37,6 @@ export default defineConfig({
               compatibilityDate: "2026-07-28",
               durableObjects: {
                 FIXTURE_SYNC_OBJECT: { className: "FixtureSyncObject", useSQLite: true },
-                CUSTOM_CODEC_OBJECT: { className: "CustomCodecSyncObject", useSQLite: true },
               },
             },
           }),

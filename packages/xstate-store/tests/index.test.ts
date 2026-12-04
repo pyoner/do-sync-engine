@@ -1,13 +1,39 @@
+import { Effect, Option, Schema } from "effect";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import type { Mutation, Query, Topics } from "@do-sync-engine/core";
-import type { Codec } from "@do-sync-engine/durable-object-websocket/protocol";
+import {
+  createProtocol,
+  type ProtocolQueries,
+} from "@do-sync-engine/durable-object-websocket/protocol";
+import type { Topics } from "@do-sync-engine/core";
 import { createSyncStore } from "../src/index.ts";
 
-type Queries = {
-  count: Query<[], number>;
-  other: Query<[], number>;
-};
-type Mutations = { increment: Mutation<[], void> };
+const testProtocol = createProtocol({
+  queries: {
+    count: { result: Schema.Number },
+    other: { result: Schema.Number },
+  },
+  mutations: {
+    increment: {},
+  },
+});
+
+const richProtocol = createProtocol({
+  queries: {
+    event: {
+      params: Schema.Tuple([Schema.BigInt, Schema.Date]),
+      result: Schema.Struct({
+        id: Schema.BigInt,
+        at: Schema.Date,
+        note: Schema.Option(Schema.String),
+      }),
+    },
+  },
+  mutations: {
+    record: { params: Schema.Tuple([Schema.BigInt, Schema.Date]) },
+  },
+});
+
+type Queries = ProtocolQueries<typeof testProtocol>;
 
 function installFakeWebSocket() {
   class FakeWebSocket extends EventTarget {
@@ -46,7 +72,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("createSyncStore", () => {
   it("walks idle -> connecting -> ready -> disconnected", () => {
     const sockets = installFakeWebSocket();
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    using client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     const types: string[] = [];
     client.store.on("*", (event) => types.push(event.type));
 
@@ -69,7 +95,7 @@ describe("createSyncStore", () => {
 
   it("only allows subscribe, unsubscribe and sync when ready", () => {
     const sockets = installFakeWebSocket();
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    using client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     const can = () => [
       client.store.can.subscribe({ topic: countTopic, key: "count" }),
       client.store.can.unsubscribe({ topic: countTopic, key: "count" }),
@@ -92,7 +118,7 @@ describe("createSyncStore", () => {
 
   it("sends protocol messages and routes Update and Error frames", () => {
     const sockets = installFakeWebSocket();
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    using client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     const synced: Array<{ key: string; value: unknown }> = [];
     client.store.on("synced", ({ key, value }) => synced.push({ key, value }));
 
@@ -131,37 +157,53 @@ describe("createSyncStore", () => {
     expect(status(client)).toBe("ready");
     expect(client.store.getSnapshot().context.error?.message).toBe("boom");
 
+    // Malformed server payload fails decoding without disconnecting.
+    sockets[0]?.dispatchEvent(
+      new MessageEvent("message", {
+        data: JSON.stringify({ _tag: "Update", topic: countTopic, value: "not-a-number" }),
+      }),
+    );
+    expect(status(client)).toBe("ready");
+    expect(client.store.getSnapshot().context.error).toBeInstanceOf(Error);
+
     client.unsubscribe(countTopic, "c");
     expect(client.store.getSnapshot().context.topics["c"]).toBeUndefined();
     expect(JSON.parse(sockets[0]!.sent[2]!)).toEqual({ _tag: "Unsubscribe", topic: countTopic });
   });
 
-  it("supports a custom codec", () => {
+  it("encodes and decodes BigInt, Date, and Option via canonical JSON codecs", () => {
     const sockets = installFakeWebSocket();
-    const codec: Codec = {
-      encode: (msg) => `custom:${JSON.stringify(msg)}`,
-      decode: (raw) => JSON.parse(raw.slice("custom:".length)),
-    };
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost", codec });
+    using client = createSyncStore({ url: "ws://localhost", protocol: richProtocol });
+    const at = new Date("2026-01-02T03:04:05.000Z");
 
     client.connect();
     sockets[0]?.dispatchEvent(new Event("open"));
-    client.subscribe(countTopic);
-    expect(sockets[0]?.sent[0]).toBe(
-      `custom:${JSON.stringify({ _tag: "Subscribe", topic: countTopic })}`,
-    );
+    client.subscribe({ name: "event", params: [42n, at] });
+    client.sync("record", [7n, at]);
 
-    sockets[0]?.dispatchEvent(
-      new MessageEvent("message", {
-        data: `custom:${JSON.stringify({ _tag: "Update", topic: countTopic, value: 7 })}`,
+    expect(sockets[0]?.sent.map((m) => JSON.parse(m))).toEqual([
+      { _tag: "Subscribe", topic: { name: "event", params: ["42", at.toISOString()] } },
+      { _tag: "Sync", mutation: "record", params: ["7", at.toISOString()] },
+    ]);
+
+    const encodedUpdate = Effect.runSync(
+      richProtocol.encodeServerMessage({
+        _tag: "Update",
+        topic: { name: "event", params: [42n, at] },
+        value: { id: 42n, at, note: Option.some("ok") },
       }),
     );
-    expect(client.store.getSnapshot().context.topics["count"]).toBe(7);
+    sockets[0]?.dispatchEvent(new MessageEvent("message", { data: encodedUpdate }));
+    expect(client.store.getSnapshot().context.topics["event"]).toEqual({
+      id: 42n,
+      at,
+      note: Option.some("ok"),
+    });
   });
 
   it("fails the connection, clears topics, and ignores stale socket events", () => {
     const sockets = installFakeWebSocket();
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    using client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     const errors: Error[] = [];
     client.store.on("closed", ({ error }) => errors.push(error));
 
@@ -182,7 +224,7 @@ describe("createSyncStore", () => {
 
   it("closes the failed socket before a closed listener reconnects", () => {
     const sockets = installFakeWebSocket();
-    using client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    using client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     client.store.on("closed", () => client.connect());
 
     client.connect();
@@ -195,7 +237,7 @@ describe("createSyncStore", () => {
 
   it("disposal disconnects", () => {
     const sockets = installFakeWebSocket();
-    const client = createSyncStore<Queries, Mutations>({ url: "ws://localhost" });
+    const client = createSyncStore({ url: "ws://localhost", protocol: testProtocol });
     client.connect();
     client[Symbol.dispose]();
     expect(sockets[0]?.closed).toBe(true);
@@ -204,9 +246,11 @@ describe("createSyncStore", () => {
 
   it("exposes query results as deeply readonly", () => {
     installFakeWebSocket();
-    using client = createSyncStore<{ rows: Query<[], number[]> }, Mutations>({
-      url: "ws://localhost",
+    const rowsProtocol = createProtocol({
+      queries: { rows: { result: Schema.Array(Schema.Number) } },
+      mutations: {},
     });
+    using client = createSyncStore({ url: "ws://localhost", protocol: rowsProtocol });
     const rows = client.store.getSnapshot().context.topics["rows"];
     // @ts-expect-error results are deeply readonly
     rows?.push(1);

@@ -1,14 +1,13 @@
 import { env, exports } from "cloudflare:workers";
 import { evictDurableObject } from "cloudflare:test";
+import { Effect, Option } from "effect";
 import { describe, expect, it } from "vite-plus/test";
+import type { ClientMessage, ServerMessage, UpdateMessage } from "../src/protocol.ts";
 import {
-  jsonCodec,
-  type ClientMessage,
-  type Codec,
-  type ServerMessage,
-  type UpdateMessage,
-} from "../src/protocol.ts";
-import { extendedCodec, type FixtureMutations, type FixtureQueries } from "./cloudflare-worker.ts";
+  fixtureProtocol,
+  type FixtureMutations,
+  type FixtureQueries,
+} from "./cloudflare-worker.ts";
 
 const worker = exports as unknown as {
   default: { fetch(request: Request): Promise<Response> };
@@ -21,7 +20,7 @@ type CounterUpdate = UpdateMessage<Pick<FixtureQueries, "counter">>;
 const isCounterUpdate = (message: FixtureServerMessage): message is CounterUpdate =>
   message._tag === "Update" && message.topic.name === "counter";
 
-async function connect(path = "/", codec: Codec = jsonCodec) {
+async function connect(path = "/") {
   const response = await worker.default.fetch(
     new Request(`https://example.com${path}`, { headers: { Upgrade: "websocket" } }),
   );
@@ -33,7 +32,7 @@ async function connect(path = "/", codec: Codec = jsonCodec) {
   let closed = false;
 
   socket.addEventListener("message", ({ data }) => {
-    const message = codec.decode(String(data)) as FixtureServerMessage;
+    const message = Effect.runSync(fixtureProtocol.decodeServerMessage(String(data)));
     received.push(message);
     for (const waiter of [...waiters]) waiter(message);
   });
@@ -41,8 +40,12 @@ async function connect(path = "/", codec: Codec = jsonCodec) {
     closed = true;
   });
 
-  const send = (message: FixtureClientMessage | Record<string, unknown>) => {
-    socket.send(codec.encode(message));
+  const send = (message: FixtureClientMessage) => {
+    socket.send(Effect.runSync(fixtureProtocol.encodeClientMessage(message)));
+  };
+
+  const sendRaw = (payload: Record<string, unknown>) => {
+    socket.send(JSON.stringify(payload));
   };
 
   const waitFor = (
@@ -64,6 +67,7 @@ async function connect(path = "/", codec: Codec = jsonCodec) {
     socket,
     received,
     send,
+    sendRaw,
     waitFor,
     isClosed: () => closed,
   };
@@ -212,7 +216,7 @@ describe("Durable Object WebSocket transport", () => {
   it("returns structured Error frames for unknown query, mutation, or invalid messages", async () => {
     const client = await connect();
     try {
-      client.send({
+      client.sendRaw({
         _tag: "Subscribe",
         id: "err-q",
         topic: { name: "unknownQuery", params: [] },
@@ -224,7 +228,7 @@ describe("Durable Object WebSocket transport", () => {
         tag: "UnknownQueryError",
       });
 
-      client.send({
+      client.sendRaw({
         _tag: "Sync",
         id: "err-m",
         mutation: "unknownMutation",
@@ -237,13 +241,25 @@ describe("Durable Object WebSocket transport", () => {
         tag: "UnknownMutationError",
       });
 
+      client.sendRaw({
+        _tag: "Subscribe",
+        id: "err-params",
+        topic: { name: "counter", params: [123] },
+      });
+      const paramsError = await client.waitFor((m) => m._tag === "Error" && m.id === "err-params");
+      expect(paramsError).toMatchObject({
+        _tag: "Error",
+        id: "err-params",
+        tag: "InvalidMessageError",
+      });
+
       client.socket.send("{not valid json");
       const parseError = await client.waitFor(
         (m) => m._tag === "Error" && m.id === undefined && m.tag === "InvalidMessageError",
       );
       expect(parseError._tag).toBe("Error");
 
-      client.send({ _tag: "Bogus", id: "err-schema" });
+      client.sendRaw({ _tag: "Bogus", id: "err-schema" });
       const schemaError = await client.waitFor((m) => m._tag === "Error" && m.id === "err-schema");
       expect(schemaError).toMatchObject({
         _tag: "Error",
@@ -255,34 +271,47 @@ describe("Durable Object WebSocket transport", () => {
     }
   });
 
-  it("supports custom codecs preserving bigint and null vs undefined", async () => {
-    const client = await connect("/custom", extendedCodec);
+  it("round-trips BigInt, Date, and Option via canonical JSON codecs including across hibernation", async () => {
+    const stub = env.FIXTURE_SYNC_OBJECT.getByName("default");
+    const client = await connect();
     try {
+      const at = new Date("2026-01-02T03:04:05.000Z");
       client.send({
         _tag: "Subscribe",
-        id: "u",
-        topic: { name: "echoParams", params: [1n, undefined] },
+        id: "s-some",
+        topic: { name: "echoParams", params: [1n, at, Option.some("hello")] },
       });
       client.send({
         _tag: "Subscribe",
-        id: "n",
-        topic: { name: "echoParams", params: [1n, null] },
+        id: "s-none",
+        topic: { name: "echoParams", params: [2n, at, Option.none()] },
       });
-      await client.waitFor((m) => m._tag === "Ack" && m.id === "n");
+      await client.waitFor((m) => m._tag === "Ack" && m.id === "s-none");
 
-      const updates = client.received.filter((m) => m._tag === "Update");
+      const updates = client.received.filter(
+        (m) => m._tag === "Update" && m.topic.name === "echoParams",
+      );
       expect(updates).toEqual([
         {
           _tag: "Update",
-          topic: { name: "echoParams", params: [1n, undefined] },
-          value: { count: 1n, optional: undefined },
+          topic: { name: "echoParams", params: [1n, at, Option.some("hello")] },
+          value: { count: 1n, at, note: Option.some("hello") },
         },
         {
           _tag: "Update",
-          topic: { name: "echoParams", params: [1n, null] },
-          value: { count: 1n, optional: null },
+          topic: { name: "echoParams", params: [2n, at, Option.none()] },
+          value: { count: 2n, at, note: Option.none() },
         },
       ]);
+
+      // Rich topic params survive DO hibernation attachment round-trip too.
+      await evictDurableObject(stub);
+      client.send({
+        _tag: "Unsubscribe",
+        id: "u-some",
+        topic: { name: "echoParams", params: [1n, at, Option.some("hello")] },
+      });
+      await client.waitFor((m) => m._tag === "Ack" && m.id === "u-some");
     } finally {
       client.socket.close();
     }

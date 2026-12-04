@@ -1,12 +1,25 @@
 export { DurableObjectWebSocket } from "./durable-object-websocket";
-export type { DurableObjectWebSocketOptions } from "./durable-object-websocket";
-export { jsonCodec } from "./protocol";
+export type { TransportSyncEngine } from "./durable-object-websocket";
+export { createProtocol, InvalidMessageError } from "./protocol";
 export type {
   AckMessage,
+  AnyProtocol,
   ClientMessage,
-  Codec,
   ErrorMessage,
+  MutationDefinition,
+  MutationDefinitions,
+  MutationsFrom,
+  ParamsSchema,
+  Protocol,
+  ProtocolError,
+  ProtocolMutations,
+  ProtocolQueries,
+  QueriesFrom,
+  QueryDefinition,
+  QueryDefinitions,
+  ResultSchema,
   ServerMessage,
+  ServerProtocolError,
   SubscribeMessage,
   SyncMessage,
   UnsubscribeMessage,

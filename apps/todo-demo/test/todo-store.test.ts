@@ -1,14 +1,19 @@
 import { env, exports } from "cloudflare:workers";
 import { evictDurableObject } from "cloudflare:test";
+import { Effect } from "effect";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { createSyncStore } from "@do-sync-engine/xstate-store";
-import {
-  jsonCodec,
-  type ClientMessage,
-  type ServerMessage,
+import type {
+  ClientMessage,
+  ServerMessage,
 } from "@do-sync-engine/durable-object-websocket/protocol";
 import type { Topics } from "@do-sync-engine/core";
-import type { TodoMutations, TodoQueries, TodoSummary } from "../src/todo-protocol.ts";
+import {
+  todoProtocol,
+  type TodoMutations,
+  type TodoQueries,
+  type TodoSummary,
+} from "../src/todo-protocol.ts";
 
 type StoreContext = {
   status: string;
@@ -53,13 +58,13 @@ describe("TodoStore WebSocket transport", () => {
     const received: Array<ServerMessage<TodoQueries>> = [];
     const waiters = new Set<(message: ServerMessage<TodoQueries>) => void>();
     socket.addEventListener("message", ({ data }) => {
-      const message = jsonCodec.decode(String(data)) as ServerMessage<TodoQueries>;
+      const message = Effect.runSync(todoProtocol.decodeServerMessage(String(data)));
       received.push(message);
       for (const waiter of [...waiters]) waiter(message);
     });
 
     const send = (message: ClientMessage<TodoQueries, TodoMutations>) => {
-      socket.send(jsonCodec.encode(message));
+      socket.send(Effect.runSync(todoProtocol.encodeClientMessage(message)));
     };
     const waitFor = (
       predicate: (message: ServerMessage<TodoQueries>) => boolean,
@@ -130,8 +135,9 @@ describe("TodoStore WebSocket transport", () => {
       }
     }
     vi.stubGlobal("WebSocket", FakeWebSocket);
-    const client = createSyncStore<TodoQueries, TodoMutations>({
+    const client = createSyncStore({
       url: "ws://example.com/api/todos",
+      protocol: todoProtocol,
     });
     const allTopic: Topics<TodoQueries> = { name: "allTodos", params: [] };
     const incompleteTopic: Topics<TodoQueries> = { name: "incompleteTodos", params: [] };
@@ -275,8 +281,9 @@ describe("TodoStore WebSocket transport", () => {
       }
     }
     vi.stubGlobal("WebSocket", LiveWebSocket);
-    const client = createSyncStore<TodoQueries, TodoMutations>({
+    const client = createSyncStore({
       url: "ws://example.com/api/todos",
+      protocol: todoProtocol,
     });
     const allTopic: Topics<TodoQueries> = { name: "allTodos", params: [] };
     const resultsKey = "todos";

@@ -4,7 +4,7 @@
   import { useSelector } from "@xstate/store-svelte";
   import type { Topics } from "@do-sync-engine/core";
   import { createSyncStore } from "@do-sync-engine/xstate-store";
-  import { TODO_WS_PATH, type TodoMutations, type TodoQueries } from "./todo-protocol";
+  import { TODO_WS_PATH, todoProtocol, type TodoQueries } from "./todo-protocol";
 
   const RESULTS_KEY = "todos";
   const filters = [
@@ -13,8 +13,9 @@
     { label: "Completed", topic: { name: "completedTodos", params: [] } },
   ] as const satisfies ReadonlyArray<{ label: string; topic: Topics<TodoQueries> }>;
 
-  const syncStore = createSyncStore<TodoQueries, TodoMutations>({
+  const syncStore = createSyncStore({
     url: `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${TODO_WS_PATH}`,
+    protocol: todoProtocol,
   });
   const status = useSelector(syncStore.store, (state) => state.context.status);
   const error = useSelector(syncStore.store, (state) => state.context.error);

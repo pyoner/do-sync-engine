@@ -46,10 +46,12 @@
   "devDependencies": {
     "@types/node": "catalog:",
     "@xstate/store": "^4.2.3",
+    "effect": "catalog:",
     "typescript": "catalog:",
     "vite-plus": "catalog:"
   },
   "peerDependencies": {
-    "@xstate/store": "^4.2.3"
+    "@xstate/store": "^4.2.3",
+    "effect": "catalog:"
   }
 }
