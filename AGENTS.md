@@ -19,13 +19,14 @@ Docs are local at `node_modules/vite-plus/docs` or online at https://viteplus.de
 
 - Use the Caveman skill by default for terse, filler-free communication. Default mode: full.
 - Use the Ponytail skill by default for minimal, YAGNI implementation. Default mode: full.
-- Use the errore skill by default for TypeScript errors-as-values conventions.
+- Throw plain Error subclasses with `{ cause }` (zero third-party error libraries; see [ADR-0001](./docs/adr/0001-zero-dependency-throwing-core.md)).
 - Use the typescript-advanced-types skill for advanced TypeScript type work.
 - Use the asd-ste100 skill by default for text that another agent or system parses: error messages, tool descriptions, and agent instructions.
 
 ## Documentation
 
 - Project overview: [README.md](./README.md).
+- Domain glossary: [GLOSSARY.md](./GLOSSARY.md) and architecture decisions in [docs/adr](./docs/adr).
 - Each package and app has its own `README.md` with a short user-friendly description, referenced from its `AGENTS.md`:
   - [apps/todo-demo](./apps/todo-demo/README.md)
   - [apps/website](./apps/website/README.md)
