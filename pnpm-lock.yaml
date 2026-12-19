@@ -211,9 +211,6 @@ catalogs:
     '@xstate/store-svelte':
       specifier: ^2.0.0
       version: 2.0.0
-    capnweb:
-      specifier: ^0.12.0
-      version: 0.12.0
     drizzle-orm:
       specifier: 1.0.0-rc.4
       version: 1.0.0-rc.4
@@ -272,9 +269,6 @@ importers:
       '@types/node':
         specifier: ^24.13.2
         version: 24.13.2
-      capnweb:
-        specifier: 'catalog:'
-        version: 0.12.0
       portless:
         specifier: 'catalog:'
         version: 0.15.4
@@ -348,9 +342,6 @@ importers:
       '@do-sync-engine/core':
         specifier: workspace:*
         version: link:../core
-      capnweb:
-        specifier: 'catalog:'
-        version: 0.12.0
     devDependencies:
       '@cloudflare/vitest-pool-workers':
         specifier: latest
@@ -410,15 +401,9 @@ importers:
       '@do-sync-engine/core':
         specifier: workspace:*
         version: link:../core
-      '@do-sync-engine/durable-object-websocket':
-        specifier: workspace:*
-        version: link:../durable-object-websocket
       '@xstate/store':
         specifier: ^4.2.3
         version: 4.2.3
-      capnweb:
-        specifier: 'catalog:'
-        version: 0.12.0
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -2209,9 +2194,6 @@ packages:
 
   blake3-wasm@2.1.5:
     resolution: {integrity: sha512-F1+K8EbfOZE49dtoPtmxUQrpXaBIl3ICvasLh+nJta0xkz+9kF/7uet9fLnwKqhDrmj6g+6K3Tw9yQPUg2ka5g==}
-
-  capnweb@0.12.0:
-    resolution: {integrity: sha512-jgZ/LMtMVTi+RVlooIslH78Gg23XbDTdvcLghWx3oz17D6u5GuJARt+uhZk/wcTo+f81eeabfnow4d3zLBj+JQ==}
 
   chai@6.2.2:
     resolution: {integrity: sha512-NUPRluOfOiTKBKvWPtSD4PhFvWCqOi0BGStNWs57X9js7XGTprSmFoz5F0tWhR4WPjNeR9jXqdC7/UpSJTnlRg==}
@@ -4308,8 +4290,6 @@ snapshots:
     optional: true
 
   blake3-wasm@2.1.5: {}
-
-  capnweb@0.12.0: {}
 
   chai@6.2.2: {}
 

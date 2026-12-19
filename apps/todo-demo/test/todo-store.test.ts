@@ -1,8 +1,10 @@
 import { exports } from "cloudflare:workers";
-import { newWebSocketRpcSession, RpcStub } from "capnweb";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
+import {
+  createWebSocketTransport,
+  type ClientSocket,
+} from "@do-sync-engine/durable-object-websocket/client";
 import { createSyncStore } from "@do-sync-engine/xstate-store";
-import type { Service } from "@do-sync-engine/durable-object-websocket";
 import type { Topics } from "@do-sync-engine/core";
 import type { TodoMutations, TodoQueries, TodoSummary } from "../src/todo-protocol.ts";
 
@@ -36,7 +38,16 @@ function waitForContext(store: StoreView, predicate: (context: StoreContext) => 
   );
   return promise;
 }
-describe("TodoStore Capnweb WebSocket transport", () => {
+
+function socketAdapter(socket: WebSocket): new (url: string) => ClientSocket {
+  return class {
+    constructor() {
+      return socket as unknown as ClientSocket;
+    }
+  } as unknown as new (url: string) => ClientSocket;
+}
+
+describe("TodoStore plain WebSocket transport", () => {
   it("subscribes allTodos, adds a unique todo, observes it, and cleans up", async () => {
     const response = await exports.default.fetch(
       new Request("https://example.com/api/todos", { headers: { Upgrade: "websocket" } }),
@@ -44,52 +55,56 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     expect(response.status).toBe(101);
     const socket = response.webSocket!;
     socket.accept();
-    const client = newWebSocketRpcSession<Service<TodoQueries, TodoMutations>>(socket);
+
+    const transport = createWebSocketTransport<TodoQueries, TodoMutations>({
+      url: "ws://example.com/api/todos",
+      WebSocket: socketAdapter(socket),
+    });
+
+    const events: Array<{ value: TodoSummary[] }> = [];
+    const waiters = new Set<() => void>();
+    const waitFor = (predicate: () => boolean): Promise<void> => {
+      if (predicate()) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = () => {
+          if (!predicate()) return;
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+      });
+    };
+
+    let openResolve!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      openResolve = resolve;
+    });
+    const conn = transport.connect({
+      onOpen: () => openResolve(),
+      onEvent: (event) => {
+        events.push(event as { value: TodoSummary[] });
+        for (const waiter of [...waiters]) waiter();
+      },
+      onError: (error) => {
+        throw error;
+      },
+      onClose: () => {},
+    });
 
     try {
-      const topic = { name: "allTodos", params: [] } as const;
-
-      const events: Array<{ value: TodoSummary[] }> = [];
-      const waiters = new Set<() => void>();
-      const listener = (event: { value: TodoSummary[] }) => {
-        events.push(event);
-        for (const waiter of [...waiters]) waiter();
-      };
-
-      const waitFor = (predicate: () => boolean): Promise<void> => {
-        if (predicate()) return Promise.resolve();
-        return new Promise<void>((resolve) => {
-          const check = () => {
-            if (!predicate()) return;
-            waiters.delete(check);
-            resolve();
-          };
-          waiters.add(check);
-        });
-      };
-
-      const listenerStub = new RpcStub(listener);
-      let subscribeResult: void | Error;
-      try {
-        subscribeResult = await client.subscribe(topic as never, listenerStub as never);
-      } finally {
-        listenerStub[Symbol.dispose]();
-      }
-      if (subscribeResult instanceof Error) throw subscribeResult;
-      expect(subscribeResult).toBeUndefined();
-
+      await opened;
+      conn.subscribe({ name: "allTodos", params: [] });
       await waitFor(() => events.length >= 1);
-      const uniqueTitle = `round-trip-${crypto.randomUUID()}`;
-      const syncResult = await client.sync("addTodo", [uniqueTitle]);
-      expect(syncResult).toBeUndefined();
 
+      const uniqueTitle = `round-trip-${crypto.randomUUID()}`;
+      conn.sync("addTodo", [uniqueTitle]);
       await waitFor(() => events.some((e) => e.value.some((todo) => todo.title === uniqueTitle)));
 
       const added = events.flatMap((e) => e.value).find((todo) => todo.title === uniqueTitle);
       expect(added).toBeDefined();
 
       if (added !== undefined) {
-        await client.sync("deleteTodo", [added.id]);
+        conn.sync("deleteTodo", [added.id]);
         await waitFor(
           () =>
             events.length > 0 &&
@@ -97,10 +112,9 @@ describe("TodoStore Capnweb WebSocket transport", () => {
         );
       }
 
-      const unsubResult = await client.unsubscribe(topic);
-      expect(unsubResult).toBeUndefined();
+      conn.unsubscribe({ name: "allTodos", params: [] });
     } finally {
-      client[Symbol.dispose]();
+      conn[Symbol.dispose]();
       socket.close();
     }
   });
@@ -112,17 +126,12 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     expect(response.status).toBe(101);
     const socket = response.webSocket!;
     socket.accept();
-    class FakeWebSocket {
-      static CLOSING = WebSocket.CLOSING;
 
-      constructor() {
-        queueMicrotask(() => socket.dispatchEvent(new Event("open")));
-        return socket as unknown as FakeWebSocket;
-      }
-    }
-    vi.stubGlobal("WebSocket", FakeWebSocket);
-    const client = createSyncStore<TodoQueries, TodoMutations>({
-      url: "ws://example.com/api/todos",
+    const client = createSyncStore({
+      transport: createWebSocketTransport<TodoQueries, TodoMutations>({
+        url: "ws://example.com/api/todos",
+        WebSocket: socketAdapter(socket),
+      }),
     });
     const allTopic: Topics<TodoQueries> = { name: "allTodos", params: [] };
     const incompleteTopic: Topics<TodoQueries> = { name: "incompleteTodos", params: [] };
@@ -218,7 +227,6 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     } finally {
       client[Symbol.dispose]();
       socket.close();
-      vi.unstubAllGlobals();
     }
   });
 });

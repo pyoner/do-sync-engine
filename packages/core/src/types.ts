@@ -67,3 +67,27 @@ export type SyncEngineOptions<
   readonly queries: Queries;
   readonly mutations?: Mutations;
 };
+
+export type SyncTransportHandlers<Q extends QueryRecord = QueryRecord> = {
+  readonly onOpen: () => void;
+  readonly onEvent: (event: ListenerEvent<Topics<Q>, OpResult<Q[StringKey<Q>]>>) => void;
+  readonly onError: (error: Error) => void;
+  readonly onClose: (error: Error) => void;
+};
+
+export interface SyncConnection<
+  Q extends QueryRecord = QueryRecord,
+  M extends MutationRecord = MutationRecord,
+> extends Disposable {
+  subscribe<Name extends StringKey<Q>>(topic: Topic<Name, OpParams<Q[Name]>>): void;
+  unsubscribe<Name extends StringKey<Q>>(topic: Topic<Name, OpParams<Q[Name]>>): void;
+  sync<Name extends StringKey<M>>(mutation: Name, params: OpParams<M[Name]>): void;
+  [Symbol.dispose](): void;
+}
+
+export interface SyncTransport<
+  Q extends QueryRecord = QueryRecord,
+  M extends MutationRecord = MutationRecord,
+> {
+  connect(handlers: SyncTransportHandlers<Q>): SyncConnection<Q, M>;
+}

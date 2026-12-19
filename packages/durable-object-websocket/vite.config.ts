@@ -5,7 +5,7 @@ export default defineConfig({
   pack: {
     entry: {
       index: "src/index.ts",
-      service: "src/service.ts",
+      client: "src/client.ts",
     },
     exports: {
       devExports: true,
@@ -21,7 +21,7 @@ export default defineConfig({
         );
       },
     },
-    deps: { neverBundle: ["@do-sync-engine/core", "cloudflare:workers", "capnweb"] },
+    deps: { neverBundle: ["@do-sync-engine/core", "cloudflare:workers"] },
   },
   lint: { options: { typeAware: true, typeCheck: true } },
   fmt: {},

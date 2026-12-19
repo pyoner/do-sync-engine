@@ -1,13 +1,18 @@
 # @do-sync-engine/xstate-store
 
-Client-side store for `@do-sync-engine`. `createSyncStore()` connects to a Durable Object over WebSocket and keeps an [XState Store](https://stately.ai/docs/xstate-store) in sync with live query results, so UI frameworks can read server state like any other store.
+Client-side store for `@do-sync-engine`. `createSyncStore()` wraps any `SyncTransport` from `@do-sync-engine/core` and keeps an [XState Store](https://stately.ai/docs/xstate-store) in sync with live query results, so UI frameworks can read server state like any other store.
 
 ## Usage
 
 ```ts
+import { createWebSocketTransport } from "@do-sync-engine/durable-object-websocket/client";
 import { createSyncStore } from "@do-sync-engine/xstate-store";
 
-const sync = createSyncStore<Queries, Mutations>({ url: "wss://example.com/api/todos" });
+const sync = createSyncStore({
+  transport: createWebSocketTransport<Queries, Mutations>({
+    url: "wss://example.com/api/todos",
+  }),
+});
 
 sync.store.subscribe((snapshot) => console.log(snapshot.context.status, snapshot.context.topics));
 
@@ -18,15 +23,15 @@ sync.sync("addTodo", ["Buy milk"]);
 
 sync.unsubscribe({ name: "allTodos", params: [] }, "todos");
 sync.disconnect();
-sync[Symbol.dispose](); // close the socket and stop the store
+sync[Symbol.dispose](); // disconnect and dispose the active connection
 ```
 
-`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection failure.
+`status` is `idle`, `connecting`, `ready` or `disconnected`. `error` holds the last connection or command failure.
 
 ## Development
 
 ```bash
-vp test    # unit tests
+vp test    # unit tests (in-process via SyncEngine adapter)
 vp check   # format, lint, types
 vp pack    # build package
 ```

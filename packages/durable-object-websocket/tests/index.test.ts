@@ -1,85 +1,108 @@
 import { exports } from "cloudflare:workers";
-import { newWebSocketRpcSession, RpcStub } from "capnweb";
 import { describe, expect, it } from "vite-plus/test";
-import { SocketService, type RpcListener, type Service } from "../src/service.ts";
-import type { FixtureMutations, FixtureQueries } from "./cloudflare-worker.ts";
 import { SyncEngine, type Query } from "@do-sync-engine/core";
+import { createWebSocketTransport, type ClientSocket } from "../src/client.ts";
+import type { Codec } from "../src/protocol.ts";
+import { SocketSession } from "../src/session.ts";
+import type { FixtureMutations, FixtureQueries } from "./cloudflare-worker.ts";
 
 const worker = exports as unknown as {
   default: { fetch(request: Request): Promise<Response> };
 };
 
-type Client = RpcStub<Service<FixtureQueries, FixtureMutations>>;
+function createTrackedClient<Q extends FixtureQueries, M extends FixtureMutations>(
+  socket: WebSocket,
+) {
+  const events: Array<{ topic: { name: string; params: readonly unknown[] }; value: unknown }> = [];
+  const errors: Error[] = [];
+  const waiters = new Set<() => void>();
+  const notify = () => {
+    for (const waiter of [...waiters]) waiter();
+  };
 
-async function connect(): Promise<{ client: Client; socket: WebSocket }> {
+  const transport = createWebSocketTransport<Q, M>({
+    url: "ws://example.com",
+    WebSocket: class {
+      constructor() {
+        return socket as unknown as ClientSocket;
+      }
+    } as unknown as new (url: string) => ClientSocket,
+  });
+
+  let openResolve!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    openResolve = resolve;
+  });
+
+  const conn = transport.connect({
+    onOpen: () => openResolve(),
+    onEvent: (event) => {
+      events.push(event);
+      notify();
+    },
+    onError: (error) => {
+      errors.push(error);
+      notify();
+    },
+    onClose: () => {},
+  });
+
+  const waitFor = (predicate: () => boolean): Promise<void> => {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (!predicate()) return;
+        waiters.delete(check);
+        resolve();
+      };
+      waiters.add(check);
+    });
+  };
+
+  return { conn, events, errors, opened, waitFor };
+}
+
+async function connect() {
   const response = await worker.default.fetch(
     new Request("https://example.com", { headers: { Upgrade: "websocket" } }),
   );
   const socket = response.webSocket!;
   socket.accept();
-  const client = newWebSocketRpcSession<Service<FixtureQueries, FixtureMutations>>(socket);
-  return { client, socket };
+  const client = createTrackedClient<FixtureQueries, FixtureMutations>(socket);
+  await client.opened;
+  return { ...client, socket };
 }
 
-function waitForCallback<T>(
-  record: { events: T[]; waiters: Set<(event: T) => void> },
-  predicate: (event: T) => boolean,
-): Promise<T> {
-  const existing = record.events.find(predicate);
-  if (existing !== undefined) return Promise.resolve(existing);
-  return new Promise<T>((resolve) => {
-    const waiter = (event: T) => {
-      if (!predicate(event)) return;
-      record.waiters.delete(waiter);
-      resolve(event);
-    };
-    record.waiters.add(waiter);
-  });
-}
-
-function createListener<T>() {
-  const record = {
-    events: [] as T[],
-    waiters: new Set<(event: T) => void>(),
-  };
-  const listener = (event: T) => {
-    record.events.push(event);
-    for (const waiter of [...record.waiters]) waiter(event);
-  };
-  return {
-    record,
-    listener,
-    wait: (predicate: (event: T) => boolean) => waitForCallback(record, predicate),
-  };
-}
-
-function createDisposableRpcListener(
-  onDispose: () => void,
-  onEvent?: (event: unknown) => void,
-): RpcListener {
-  const owned = Object.assign((event: unknown) => onEvent?.(event), {
-    [Symbol.dispose]: onDispose,
-  });
-  return Object.assign((_event: unknown) => {}, {
-    dup: () => owned,
-    [Symbol.dispose]: () => {},
-  }) as unknown as RpcListener;
-}
-
-async function subscribeWithStub<T>(
-  client: Client,
-  topic: unknown,
-  listener: (event: T) => void,
-): Promise<void | Error> {
-  const stub = new RpcStub(listener);
-  try {
-    return await client.subscribe(topic as never, stub as never);
-  } finally {
-    stub[Symbol.dispose]();
+function encodeTagged(value: unknown): unknown {
+  if (typeof value === "bigint") return { __t: "bigint", v: value.toString() };
+  if (value === undefined) return { __t: "undefined" };
+  if (Array.isArray(value)) return value.map(encodeTagged);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, encodeTagged(v)]),
+    );
   }
+  return value;
 }
 
-describe("Durable Object Capnweb WebSocket transport", () => {
+function decodeTagged(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(decodeTagged);
+  if (value !== null && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (obj.__t === "bigint" && typeof obj.v === "string") return BigInt(obj.v);
+    if (obj.__t === "undefined") return undefined;
+    return Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, decodeTagged(v)]));
+  }
+  return value;
+}
+
+const taggedCodec: Codec = {
+  encode: (message) => JSON.stringify(encodeTagged(message)),
+  decode: (data) =>
+    decodeTagged(JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data))),
+};
+
+describe("Durable Object plain WebSocket transport", () => {
   it("rejects non-WebSocket requests", async () => {
     const response = await worker.default.fetch(new Request("https://example.com"));
     expect([response.status, await response.text()]).toEqual([
@@ -88,29 +111,18 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     ]);
   });
 
-  it("handles subscribe, parameter-stub disposal, and mutation updates", async () => {
-    const { client, socket } = await connect();
+  it("handles subscribe and mutation updates", async () => {
+    const { conn, events, waitFor, socket } = await connect();
     try {
       const key = `sub-${crypto.randomUUID()}`;
-      const topic = { name: "counter", params: [key] } as const;
+      conn.subscribe({ name: "counter", params: [key] });
+      await waitFor(() => events.some((e) => (e.value as { value: number }).value === 0));
 
-      const { record, listener, wait } = createListener<{
-        value: { key: string; value: number };
-      }>();
-      const result = await subscribeWithStub(client, topic, listener);
-      expect(result).toBeUndefined();
-
-      const initial = await wait((e) => e.value.key === key && e.value.value === 0);
-      expect(initial.value.value).toBe(0);
-
-      const syncResult = await client.sync("increment", [key, 2]);
-      expect(syncResult).toBeUndefined();
-
-      const updated = await wait((e) => e.value.key === key && e.value.value === 2);
-      expect(updated.value.value).toBe(2);
-      expect(record.events.length).toBe(2);
+      conn.sync("increment", [key, 2]);
+      await waitFor(() => events.some((e) => (e.value as { value: number }).value === 2));
+      expect(events).toHaveLength(2);
     } finally {
-      client[Symbol.dispose]();
+      conn[Symbol.dispose]();
       socket.close();
     }
   });
@@ -120,95 +132,86 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     const second = await connect();
     try {
       const key = `multi-${crypto.randomUUID()}`;
-      const topic = { name: "counter", params: [key] } as const;
-      const equivalentTopic = { name: "counter", params: [key] } as const;
+      first.conn.subscribe({ name: "counter", params: [key] });
+      await first.waitFor(() => first.events.length === 1);
 
-      const firstListener = createListener<{ value: { key: string; value: number } }>();
-      const otherSocketListener = createListener<{ value: { key: string; value: number } }>();
+      second.conn.subscribe({ name: "counter", params: [key] });
+      await second.waitFor(() => second.events.length === 1);
 
-      expect(await subscribeWithStub(first.client, topic, firstListener.listener)).toBeUndefined();
-      await firstListener.wait((e) => e.value.value === 0);
-      expect(
-        await subscribeWithStub(second.client, equivalentTopic, otherSocketListener.listener),
-      ).toBeUndefined();
-      await otherSocketListener.wait((e) => e.value.value === 0);
-
-      await first.client.sync("increment", [key, 1]);
-      await firstListener.wait((e) => e.value.value === 1);
-      await otherSocketListener.wait((e) => e.value.value === 1);
-      expect(firstListener.record.events.length).toBe(2);
-      expect(otherSocketListener.record.events.length).toBe(2);
+      first.conn.sync("increment", [key, 1]);
+      await first.waitFor(() => first.events.length === 2);
+      await second.waitFor(() => second.events.length === 2);
+      expect(first.events[1]?.value).toEqual({ key, value: 1 });
+      expect(second.events[1]?.value).toEqual({ key, value: 1 });
     } finally {
-      first.client[Symbol.dispose]();
+      first.conn[Symbol.dispose]();
       first.socket.close();
-      second.client[Symbol.dispose]();
+      second.conn[Symbol.dispose]();
       second.socket.close();
     }
   });
 
-  it("unsubscribes using separately serialized equivalent topics", async () => {
-    const { client, socket } = await connect();
+  it("unsubscribes using separately serialized equivalent topics and deduplicates", async () => {
+    const client = await connect();
     try {
       const key1 = `unsub1-${crypto.randomUUID()}`;
       const key2 = `unsub2-${crypto.randomUUID()}`;
-      const topic1 = { name: "counter", params: [key1] } as const;
-      const topic2 = { name: "counter", params: [key2] } as const;
-      const unknownTopic = { name: "counter", params: ["unknown"] } as const;
+      client.conn.subscribe({ name: "counter", params: [key1] });
+      client.conn.subscribe({ name: "counter", params: [key2] });
+      await client.waitFor(() => client.events.length === 2);
 
-      const cb1 = createListener<{ value: { key: string; value: number } }>();
-      const cb2 = createListener<{ value: { key: string; value: number } }>();
-      expect(await subscribeWithStub(client, topic1, cb1.listener)).toBeUndefined();
-      expect(await subscribeWithStub(client, topic2, cb2.listener)).toBeUndefined();
-      await cb1.wait((e) => e.value.value === 0);
-      await cb2.wait((e) => e.value.value === 0);
+      client.conn.unsubscribe({ name: "counter", params: [key1] });
+      client.conn.sync("increment", [key1, 1]);
+      client.conn.sync("increment", [key2, 5]);
+      await client.waitFor(() =>
+        client.events.some(
+          (e) =>
+            (e.value as { key: string; value: number }).key === key2 &&
+            (e.value as { value: number }).value === 5,
+        ),
+      );
+      expect(client.events.filter((e) => (e.value as { key: string }).key === key1)).toHaveLength(
+        1,
+      );
+      expect(client.events.filter((e) => (e.value as { key: string }).key === key2)).toHaveLength(
+        2,
+      );
 
-      expect(await client.unsubscribe({ name: "counter", params: [key1] })).toBeUndefined();
-      await client.sync("increment", [key1, 1]);
-      await client.sync("increment", [key2, 5]);
-      await cb2.wait((e) => e.value.value === 5);
-      expect(cb1.record.events).toHaveLength(1);
-      expect(cb2.record.events).toHaveLength(2);
-
-      expect(await client.unsubscribe(topic2)).toBeUndefined();
-      expect(await client.unsubscribe(unknownTopic)).toBeUndefined();
+      client.conn.unsubscribe({ name: "counter", params: [key2] });
+      client.conn.unsubscribe({ name: "counter", params: ["unknown"] });
     } finally {
-      client[Symbol.dispose]();
-      socket.close();
+      client.conn[Symbol.dispose]();
+      client.socket.close();
     }
   });
 
   it("isolates connections and preserves active listeners after another closes", async () => {
     const first = await connect();
     const second = await connect();
-    const idle = await connect();
     try {
       const key = `iso-${crypto.randomUUID()}`;
-      const topic = { name: "counter", params: [key] } as const;
+      first.conn.subscribe({ name: "counter", params: [key] });
+      second.conn.subscribe({ name: "counter", params: [key] });
+      await first.waitFor(() => first.events.length === 1);
+      await second.waitFor(() => second.events.length === 1);
 
-      const cb1 = createListener<{ value: { key: string; value: number } }>();
-      const cb2 = createListener<{ value: { key: string; value: number } }>();
-      expect(await subscribeWithStub(first.client, topic, cb1.listener)).toBeUndefined();
-      expect(await subscribeWithStub(second.client, topic, cb2.listener)).toBeUndefined();
-      await cb1.wait((e) => e.value.value === 0);
-      expect(await first.client.unsubscribe(topic)).toBeUndefined();
-      await first.client.sync("increment", [key, 4]);
-      await cb2.wait((e) => e.value.value === 4);
-      expect(cb1.record.events).toHaveLength(1);
+      first.conn.unsubscribe({ name: "counter", params: [key] });
+      first.conn.sync("increment", [key, 4]);
+      await second.waitFor(() => second.events.length === 2);
+      expect(first.events).toHaveLength(1);
 
-      first.client[Symbol.dispose]();
+      first.conn[Symbol.dispose]();
       first.socket.close();
-      await second.client.sync("increment", [key, 3]);
-      await cb2.wait((e) => e.value.value === 7);
-      expect(cb2.record.events.length).toBe(3);
+      second.conn.sync("increment", [key, 3]);
+      await second.waitFor(() => second.events.length === 3);
+      expect(second.events[2]?.value).toEqual({ key, value: 7 });
     } finally {
-      second.client[Symbol.dispose]();
+      second.conn[Symbol.dispose]();
       second.socket.close();
-      idle.client[Symbol.dispose]();
-      idle.socket.close();
     }
   });
 
-  it("disposes replaced and failed RPC listeners", () => {
+  it("preserves previous subscription on failed replace and disposes on close", async () => {
     type DirectQueries = { value: Query<[], number> };
     type DirectMutations = { bump: { tables: string[]; run(): void } };
     let shouldFail = false;
@@ -234,174 +237,227 @@ describe("Durable Object Capnweb WebSocket transport", () => {
         },
       },
     });
-    const service = new SocketService(engine);
-    const topic = { name: "value", params: [] } as const;
-    const disposed: string[] = [];
-    const seen: string[] = [];
-    const first = createDisposableRpcListener(
-      () => disposed.push("first"),
-      () => seen.push("first"),
-    );
-    const second = createDisposableRpcListener(
-      () => disposed.push("second"),
-      () => seen.push("second"),
-    );
-    const failing = createDisposableRpcListener(() => disposed.push("failing"));
+
+    const pair = new WebSocketPair();
+    pair[0].accept();
+    pair[1].accept();
+    const session = new SocketSession(engine, pair[1]);
+    const client = createTrackedClient<
+      DirectQueries & FixtureQueries,
+      DirectMutations & FixtureMutations
+    >(pair[0]);
+    await client.opened;
 
     try {
-      expect(service.subscribe(topic, first)).toBeUndefined();
-      expect(disposed).toEqual([]);
-      expect(seen).toEqual(["first"]);
+      client.conn.subscribe({ name: "value", params: [] });
+      await client.waitFor(() => client.events.length === 1);
 
       shouldFail = true;
-      expect(service.subscribe(topic, failing)).toBeInstanceOf(Error);
-      expect(disposed).toEqual(["failing"]);
+      client.conn.subscribe({ name: "value", params: [] });
+      await client.waitFor(() => client.errors.length === 1);
+      expect(client.errors[0]?.name).toBe("QueryExecutionError");
 
       shouldFail = false;
-      expect(service.sync("bump", [])).toBeUndefined();
-      expect(seen).toEqual(["first", "first"]);
+      client.conn.sync("bump", []);
+      await client.waitFor(() => client.events.length === 2);
+      expect(client.events[1]?.value).toBe(1);
 
-      expect(service.subscribe(topic, second)).toBeUndefined();
-      expect(disposed).toEqual(["failing", "first"]);
-      expect(seen).toEqual(["first", "first", "second"]);
-
-      expect(service.sync("bump", [])).toBeUndefined();
-      expect(seen).toEqual(["first", "first", "second", "second"]);
-
-      expect(service.unsubscribe(topic)).toBeUndefined();
-      expect(disposed).toEqual(["failing", "first", "second"]);
-
-      const runsAfterUnsubscribe = queryRuns;
-      expect(service.sync("bump", [])).toBeUndefined();
-      expect(queryRuns).toBe(runsAfterUnsubscribe);
+      session[Symbol.dispose]();
+      const runsAfterDispose = queryRuns;
+      engine.sync("bump", []);
+      expect(queryRuns).toBe(runsAfterDispose);
     } finally {
-      service[Symbol.dispose]();
-      first[Symbol.dispose]();
-      second[Symbol.dispose]();
-      failing[Symbol.dispose]();
+      session[Symbol.dispose]();
+      client.conn[Symbol.dispose]();
+      pair[0].close();
+      pair[1].close();
     }
   });
 
-  it("disposes socket subscriptions on close and rejects subscriptions after close", () => {
+  it("self-disposes dead sockets without disrupting sibling sockets", () => {
+    let value = 0;
     let queryRuns = 0;
-    let count = 0;
-    const engine = new SyncEngine<FixtureQueries, FixtureMutations>({
+    const engine = new SyncEngine({
       queries: {
-        counter: {
-          tables: ["counters"],
-          run: (key) => {
+        value: {
+          tables: ["v"],
+          run: () => {
             queryRuns += 1;
-            return { key, value: count };
+            return value;
           },
         },
-        echoParams: { tables: [], run: (value, optional) => ({ count: value, optional }) },
       },
       mutations: {
-        increment: {
-          tables: ["counters"],
-          run: (_key, amount) => {
-            count += amount;
+        inc: {
+          tables: ["v"],
+          run: () => {
+            value += 1;
           },
         },
       },
     });
-    const service = new SocketService(engine);
-    const topic = { name: "counter", params: ["cleanup"] } as const;
-    const distinctTopic = { name: "counter", params: ["distinct"] } as const;
-    const disposed: string[] = [];
-    const stub = createDisposableRpcListener(() => disposed.push("stub"));
-    const distinctStub = createDisposableRpcListener(() => disposed.push("distinctStub"));
 
+    function createFakeSocket(sendImpl: (data: unknown) => void) {
+      const listeners = new Map<string, Set<(event?: unknown) => void>>();
+      return {
+        send: sendImpl,
+        addEventListener: (type: string, fn: (event?: unknown) => void) => {
+          const set = listeners.get(type) ?? new Set();
+          set.add(fn);
+          listeners.set(type, set);
+        },
+        removeEventListener: (type: string, fn: (event?: unknown) => void) => {
+          listeners.get(type)?.delete(fn);
+        },
+        emitMessage: (data: string) => {
+          for (const fn of listeners.get("message") ?? []) fn({ data });
+        },
+      };
+    }
+
+    let deadSends = 0;
+    const deadSocket = createFakeSocket(() => {
+      deadSends += 1;
+      if (deadSends > 1) throw new Error("socket closed");
+    });
+    const healthyMessages: string[] = [];
+    const healthySocket = createFakeSocket((data) => healthyMessages.push(String(data)));
+
+    const deadSession = new SocketSession(engine, deadSocket as never);
+    const healthySession = new SocketSession(engine, healthySocket as never);
+
+    deadSocket.emitMessage(
+      JSON.stringify({ type: "subscribe", topic: { name: "value", params: [] } }),
+    );
+    healthySocket.emitMessage(
+      JSON.stringify({ type: "subscribe", topic: { name: "value", params: [] } }),
+    );
+    expect(healthyMessages).toHaveLength(1);
+
+    engine.sync("inc", []);
+    expect(healthyMessages).toHaveLength(2);
+
+    healthySession[Symbol.dispose]();
+    const runsAfterHealthyDispose = queryRuns;
+    engine.sync("inc", []);
+    // Dead socket already unsubscribed itself when its send threw.
+    expect(queryRuns).toBe(runsAfterHealthyDispose);
+    deadSession[Symbol.dispose]();
+  });
+
+  it("sends error frames on unknown query, unknown mutation, and malformed JSON", async () => {
+    const client = await connect();
     try {
-      expect(service.subscribe(topic, stub)).toBeUndefined();
-      expect(service.subscribe(distinctTopic, distinctStub)).toBeUndefined();
-      expect(queryRuns).toBe(2);
+      client.conn.subscribe({ name: "unknownQuery" as never, params: [] as never });
+      await client.waitFor(() => client.errors.length === 1);
+      expect(client.errors[0]?.name).toBe("UnknownQueryError");
 
-      service[Symbol.dispose]();
-      expect(disposed).toEqual(["stub", "distinctStub"]);
+      client.conn.sync("unknownMutation" as never, [] as never);
+      await client.waitFor(() => client.errors.length === 2);
+      expect(client.errors[1]?.name).toBe("UnknownMutationError");
 
-      expect(service.sync("increment", ["cleanup", 1])).toBeUndefined();
-      expect(queryRuns).toBe(2);
-
-      const result = service.subscribe(topic, stub);
-      expect(result).toBeInstanceOf(Error);
-      expect((result as Error).message).toBe("WebSocket RPC session is closed");
-      expect(queryRuns).toBe(2);
+      client.socket.send("{bad json");
+      await client.waitFor(() => client.errors.length === 3);
+      expect(client.errors[2]).toBeInstanceOf(Error);
     } finally {
-      stub[Symbol.dispose]();
-      distinctStub[Symbol.dispose]();
+      client.conn[Symbol.dispose]();
+      client.socket.close();
     }
   });
 
-  it("returns errors as values for unknown query or mutation", async () => {
-    const { client, socket } = await connect();
-    try {
-      const badTopic = { name: "unknownQuery", params: [] } as never;
-      const cb = createListener<unknown>();
-      const subscribeError = await subscribeWithStub(client, badTopic, cb.listener);
-      expect(subscribeError).toBeInstanceOf(Error);
+  it("supports custom codecs preserving bigint and null vs undefined", async () => {
+    const engine = new SyncEngine<FixtureQueries, FixtureMutations>({
+      queries: {
+        counter: { tables: ["c"], run: (key) => ({ key, value: 0 }) },
+        echoParams: {
+          tables: [],
+          run: (count, optional) => ({ count, optional }),
+        },
+      },
+      mutations: { increment: { tables: ["c"], run: () => {} } },
+    });
 
-      const syncError = await client.sync("unknownMutation" as never, [] as never);
-      expect(syncError).toBeInstanceOf(Error);
+    const pair = new WebSocketPair();
+    pair[0].accept();
+    pair[1].accept();
+    const session = new SocketSession(engine, pair[1], { codec: taggedCodec });
+
+    const events: Array<{ value: { count: bigint; optional: undefined | null } }> = [];
+    const waiters = new Set<() => void>();
+    const transport = createWebSocketTransport<FixtureQueries, FixtureMutations>({
+      url: "ws://example.com",
+      codec: taggedCodec,
+      WebSocket: class {
+        constructor() {
+          return pair[0] as unknown as ClientSocket;
+        }
+      } as unknown as new (url: string) => ClientSocket,
+    });
+
+    let openResolve!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      openResolve = resolve;
+    });
+    const conn = transport.connect({
+      onOpen: () => openResolve(),
+      onEvent: (event) => {
+        events.push(event as { value: { count: bigint; optional: undefined | null } });
+        for (const w of [...waiters]) w();
+      },
+      onError: () => {},
+      onClose: () => {},
+    });
+    await opened;
+
+    try {
+      conn.subscribe({ name: "echoParams", params: [1n, undefined] });
+      conn.subscribe({ name: "echoParams", params: [1n, null] });
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (events.length < 2) return;
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+        check();
+      });
+
+      expect(events.map((e) => e.value)).toEqual([
+        { count: 1n, optional: undefined },
+        { count: 1n, optional: null },
+      ]);
     } finally {
-      client[Symbol.dispose]();
-      socket.close();
+      session[Symbol.dispose]();
+      conn[Symbol.dispose]();
+      pair[0].close();
+      pair[1].close();
     }
   });
 
-  it("supports bigint and preserves null vs undefined topic distinction", async () => {
-    const { client, socket } = await connect();
-    try {
-      const topicUndef = { name: "echoParams", params: [1n, undefined] } as const;
-      const topicNull = { name: "echoParams", params: [1n, null] } as const;
-
-      const cbUndef = createListener<unknown>();
-      const cbNull = createListener<unknown>();
-
-      await subscribeWithStub(client, topicUndef, cbUndef.listener);
-      await subscribeWithStub(client, topicNull, cbNull.listener);
-      await cbUndef.wait((e) => e !== undefined);
-      await cbNull.wait((e) => e !== undefined);
-    } finally {
-      client[Symbol.dispose]();
-      socket.close();
-    }
-  });
-
-  it("enforces static compile-time type negative constraints", () => {
+  it("enforces static compile-time type constraints on transport connections", () => {
     if (false as boolean) {
-      const dummyClient = null as unknown as RpcStub<Service<FixtureQueries, FixtureMutations>>;
-      const dummyService = null as unknown as Service<FixtureQueries, FixtureMutations>;
-      const dummyTopic = null as unknown as { readonly name: "counter"; readonly params: [string] };
-      const dummyListener = (() => {}) as never;
+      const transport = createWebSocketTransport<FixtureQueries, FixtureMutations>({
+        url: "ws://example.com",
+      });
+      const conn = transport.connect({
+        onOpen: () => {},
+        onEvent: () => {},
+        onError: () => {},
+        onClose: () => {},
+      });
 
-      // @ts-expect-error - Event object passed instead of callable listener
-      void dummyClient.subscribe(dummyTopic, { value: 123 });
+      conn.subscribe({ name: "counter", params: ["a"] });
+      conn.unsubscribe({ name: "counter", params: ["a"] });
+      conn.sync("increment", ["a", 1]);
 
-      // @ts-expect-error - Callback receiving mismatched result type
-      void dummyClient.subscribe(dummyTopic, (_event: { value: { wrongProperty: boolean } }) => {});
-
-      // @ts-expect-error - Removed 3-argument subscribe overload
-      void dummyClient.subscribe(dummyTopic, dummyListener, "id");
-
-      // @ts-expect-error - Unsubscribe requires a topic
-      void dummyClient.unsubscribe("id");
-      void dummyClient.unsubscribe(dummyTopic);
-
-      // @ts-expect-error - Unknown mutation name
-      void dummyClient.sync("unknownMutation", []);
-
-      void dummyService.sync("increment", ["alpha", 1]);
-      void dummyService.unsubscribe(dummyTopic);
-
-      // @ts-expect-error - Service has no createTopic method
-      void dummyService.createTopic("counter", ["alpha"]);
-
-      // @ts-expect-error - Service has no 3-argument subscribe overload
-      void dummyService.subscribe(dummyTopic, dummyListener, "id");
-
-      // @ts-expect-error - Service unsubscribe accepts only a topic
-      void dummyService.unsubscribe("id");
+      // @ts-expect-error — unknown query name
+      conn.subscribe({ name: "missing", params: [] });
+      // @ts-expect-error — wrong query param type
+      conn.subscribe({ name: "counter", params: [123] });
+      // @ts-expect-error — unknown mutation name
+      conn.sync("missing", []);
+      // @ts-expect-error — wrong mutation param type
+      conn.sync("increment", ["a", "1"]);
     }
   });
 });

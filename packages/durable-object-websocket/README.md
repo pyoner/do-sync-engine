@@ -1,10 +1,10 @@
 # @do-sync-engine/durable-object-websocket
 
-WebSocket transport that connects browsers to a Cloudflare Durable Object running `@do-sync-engine/core`. Extend `DurableObjectWebSocket` on the server; clients talk to it over [Cap'n Web](https://github.com/cloudflare/capnweb) RPC and receive live query updates.
+Zero-dependency WebSocket transport that connects browsers to a Cloudflare Durable Object running `@do-sync-engine/core`. Uses fire-and-forget JSON messages by default, with optional custom `{ encode, decode }` codec hooks.
 
 ## Usage
 
-Extend `DurableObjectWebSocket` and pass it a `SyncEngine`. Clients that open a WebSocket to the object can subscribe to queries and run mutations over RPC.
+Server (`@do-sync-engine/durable-object-websocket`):
 
 ```ts
 import { SyncEngine } from "@do-sync-engine/core";
@@ -20,16 +20,32 @@ export class TodoStore extends DurableObjectWebSocket<Env, Queries, Mutations> {
   }
 }
 
-// In the Worker: forward WebSocket upgrade requests to the object.
 export default {
   fetch: (request, env) => env.TODO_STORE.getByName("default").fetch(request),
 } satisfies ExportedHandler<Env>;
 ```
 
+Browser client (`@do-sync-engine/durable-object-websocket/client`, zero `cloudflare:workers` import):
+
+```ts
+import { createWebSocketTransport } from "@do-sync-engine/durable-object-websocket/client";
+
+const transport = createWebSocketTransport<Queries, Mutations>({
+  url: "wss://example.com/api/todos",
+});
+```
+
 Bind the class as a Durable Object in `wrangler.jsonc`. Non-WebSocket requests to the object get a `400` response.
 
-- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket` base class.
-- `@do-sync-engine/durable-object-websocket/service` — `SocketService` and RPC types for subscribe, unsubscribe and sync calls.
+- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket`, `SocketSession`, `jsonCodec`, and wire/socket types.
+- `@do-sync-engine/durable-object-websocket/client` — `createWebSocketTransport` and `jsonCodec` for browsers and custom WebSocket clients.
+
+### Wire protocol
+
+- Client → server: `{ type: "subscribe", topic }`, `{ type: "unsubscribe", topic }`, `{ type: "sync", mutation, params }`
+- Server → client: `{ type: "event", topic, value }`, `{ type: "error", name?, message }`
+
+Pass `{ codec: { encode, decode } }` to both `DurableObjectWebSocket` / `SocketSession` and `createWebSocketTransport` when you need values JSON cannot preserve (such as `bigint`, `Date`, `Uint8Array`, or `undefined`).
 
 ## Development
 

@@ -46,6 +46,8 @@ Delivery is deduplicated per subscription using an internal 128-bit streaming fi
 
 Operations must be synchronous. Core throws plain `Error` subclasses (`UnknownQueryError`, `UnknownMutationError`, `QueryExecutionError`, `MutationExecutionError` with `cause`) on unknown operations, thrown exceptions, returned `Error` values (such as adapter errors), or returned thenables.
 
+Core also exports the type-only `SyncTransport`, `SyncConnection`, and `SyncTransportHandlers` seam (zero runtime bytes) so client stores can swap wire transports and in-memory test adapters.
+
 ## Development
 
 Run from `packages/core`:

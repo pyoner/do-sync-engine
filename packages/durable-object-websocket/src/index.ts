@@ -1,2 +1,5 @@
 export { DurableObjectWebSocket } from "./durable-object-websocket";
-export type { RpcListener, Service } from "./service";
+export { jsonCodec } from "./protocol";
+export { SocketSession } from "./session";
+export type { ClientMessage, Codec, ServerMessage, WireData } from "./protocol";
+export type { ServerSocket, SocketMessageEvent, SocketSessionOptions } from "./session";

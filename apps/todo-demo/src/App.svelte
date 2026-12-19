@@ -3,6 +3,7 @@
   import { onMount } from "svelte";
   import { useSelector } from "@xstate/store-svelte";
   import type { Topics } from "@do-sync-engine/core";
+  import { createWebSocketTransport } from "@do-sync-engine/durable-object-websocket/client";
   import { createSyncStore } from "@do-sync-engine/xstate-store";
   import { TODO_WS_PATH, type TodoMutations, type TodoQueries } from "./todo-protocol";
 
@@ -13,8 +14,10 @@
     { label: "Completed", topic: { name: "completedTodos", params: [] } },
   ] as const satisfies ReadonlyArray<{ label: string; topic: Topics<TodoQueries> }>;
 
-  const syncStore = createSyncStore<TodoQueries, TodoMutations>({
-    url: `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${TODO_WS_PATH}`,
+  const syncStore = createSyncStore({
+    transport: createWebSocketTransport<TodoQueries, TodoMutations>({
+      url: `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${TODO_WS_PATH}`,
+    }),
   });
   const status = useSelector(syncStore.store, (state) => state.context.status);
   const error = useSelector(syncStore.store, (state) => state.context.error);

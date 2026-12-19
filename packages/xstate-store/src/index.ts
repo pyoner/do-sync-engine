@@ -1,20 +1,20 @@
 import { createStoreLogic, type ExtractEvents, type Store } from "@xstate/store";
-import { RpcStub, newWebSocketRpcSession } from "capnweb";
+import { topicKey } from "@do-sync-engine/core";
 import type {
   MutationRecord,
   OpParams,
   OpResult,
   QueryRecord,
   StringKey,
+  SyncConnection,
+  SyncTransport,
   Topics,
 } from "@do-sync-engine/core";
-import type { Service } from "@do-sync-engine/durable-object-websocket";
 
 type Status = "idle" | "connecting" | "ready" | "disconnected";
 type Context<Q extends QueryRecord> = {
   status: Status;
   error: Error | null;
-  transport: WebSocket | null;
   topics: Record<string, OpResult<Q[StringKey<Q>]> | undefined>;
 };
 type SyncRequest<M extends MutationRecord> = {
@@ -24,7 +24,7 @@ type SyncRequest<M extends MutationRecord> = {
 type Events<Q extends QueryRecord, M extends MutationRecord> = {
   connect: {};
   disconnect: {};
-  opened: { transport: WebSocket };
+  opened: {};
   closed: { error: Error };
   failed: { error: Error };
   synced: { key: string; value: unknown };
@@ -59,16 +59,45 @@ const toError = (cause: unknown) =>
   new Error(cause instanceof Error ? cause.message : String(cause), { cause });
 
 export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>({
-  url,
+  transport,
 }: {
-  url: string;
+  transport: SyncTransport<Q, M>;
 }): SyncStore<Q, M> {
-  // Live socket + its RPC stub. Commands only run in `ready`, where these are current.
-  let socket: WebSocket | undefined;
-  let engine: RpcStub<Service> | undefined;
+  let sessionId = 0;
+  let activeSession = 0;
+  let connection: SyncConnection<Q, M> | undefined;
+  const keyToTopic = new Map<string, string>();
+  const topicToKeys = new Map<string, Set<string>>();
+
+  function bindKey(key: string, tk: string): void {
+    const previousTopic = keyToTopic.get(key);
+    if (previousTopic !== undefined && previousTopic !== tk) {
+      const previousKeys = topicToKeys.get(previousTopic);
+      previousKeys?.delete(key);
+      if (previousKeys !== undefined && previousKeys.size === 0) {
+        topicToKeys.delete(previousTopic);
+      }
+    }
+    keyToTopic.set(key, tk);
+    let keys = topicToKeys.get(tk);
+    if (keys === undefined) {
+      keys = new Set();
+      topicToKeys.set(tk, keys);
+    }
+    keys.add(key);
+  }
+
+  function unbindTopic(tk: string): void {
+    const keys = topicToKeys.get(tk);
+    if (keys === undefined) return;
+    topicToKeys.delete(tk);
+    for (const key of keys) {
+      if (keyToTopic.get(key) === tk) keyToTopic.delete(key);
+    }
+  }
 
   const logic = createStoreLogic<Context<Q>, Events<Q, M>, Emitted<Q>>({
-    context: (): Context<Q> => ({ status: "idle", error: null, transport: null, topics: {} }),
+    context: (): Context<Q> => ({ status: "idle", error: null, topics: {} }),
     on: {
       connect: (context, _event, enqueue) => {
         if (context.status !== "idle" && context.status !== "disconnected") return;
@@ -80,18 +109,18 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
         if (context.status !== "connecting" && context.status !== "ready") return;
         enqueue.effect(release);
         enqueue.emit.disconnected();
-        return { ...context, status: "disconnected", transport: null, topics: {}, error: null };
+        return { ...context, status: "disconnected", topics: {}, error: null };
       },
-      opened: (context, { transport }, enqueue) => {
+      opened: (context, _event, enqueue) => {
         if (context.status !== "connecting") return;
         enqueue.emit.opened();
-        return { ...context, status: "ready", transport };
+        return { ...context, status: "ready" };
       },
       closed: (context, { error }, enqueue) => {
         if (context.status !== "connecting" && context.status !== "ready") return;
         enqueue.effect(release);
         enqueue.emit.closed({ error });
-        return { ...context, status: "disconnected", transport: null, topics: {}, error };
+        return { ...context, status: "disconnected", topics: {}, error };
       },
       failed: (context, { error }, enqueue) => {
         if (context.status !== "ready") return;
@@ -107,36 +136,30 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       subscribe: (context, { topic, key }, enqueue) => {
         if (context.status !== "ready") return;
         enqueue.effect(() => {
-          const current = engine;
+          const current = connection;
           if (current === undefined) return;
-          const listener = new RpcStub((event: { value: unknown }) => {
-            if (engine === current) store.trigger.synced({ key, value: event.value });
-          });
-          void current
-            .subscribe(topic, listener)
-            .catch(toError)
-            .finally(() => listener[Symbol.dispose]())
-            .then((result) => {
-              if (engine === current && result instanceof Error) {
-                store.trigger.failed({ error: result });
-              }
-            });
+          const id = activeSession;
+          try {
+            bindKey(key, topicKey(topic));
+            current.subscribe(topic);
+          } catch (cause) {
+            if (activeSession === id) store.trigger.failed({ error: toError(cause) });
+          }
         });
         return { ...context, error: null };
       },
       unsubscribe: (context, { topic, key }, enqueue) => {
         if (context.status !== "ready") return;
         enqueue.effect(() => {
-          const current = engine;
+          const current = connection;
           if (current === undefined) return;
-          void current
-            .unsubscribe(topic)
-            .catch(toError)
-            .then((result) => {
-              if (engine === current && result instanceof Error) {
-                store.trigger.failed({ error: result });
-              }
-            });
+          const id = activeSession;
+          try {
+            unbindTopic(topicKey(topic));
+            current.unsubscribe(topic);
+          } catch (cause) {
+            if (activeSession === id) store.trigger.failed({ error: toError(cause) });
+          }
         });
         const { [key]: _removed, ...topics } = context.topics;
         return { ...context, topics };
@@ -144,52 +167,68 @@ export function createSyncStore<Q extends QueryRecord, M extends MutationRecord>
       sync: (context, { mutation, params }, enqueue) => {
         if (context.status !== "ready") return;
         enqueue.effect(() => {
-          const current = engine;
+          const current = connection;
           if (current === undefined) return;
-          void current
-            .sync(mutation, params)
-            .catch(toError)
-            .then((result) => {
-              if (engine === current && result instanceof Error) {
-                store.trigger.failed({ error: result });
-              }
-            });
+          const id = activeSession;
+          try {
+            current.sync(mutation, params);
+          } catch (cause) {
+            if (activeSession === id) store.trigger.failed({ error: toError(cause) });
+          }
         });
       },
     },
   });
   const store = logic.createStore();
 
-  const fail = (ws: WebSocket, cause: unknown) => {
-    if (socket === ws) store.trigger.closed({ error: toError(cause) });
-  };
   function open() {
+    const id = ++sessionId;
+    activeSession = id;
     try {
-      const ws = new WebSocket(url);
-      socket = ws;
-      ws.addEventListener("open", () => {
-        if (socket !== ws) return;
-        try {
-          const current = newWebSocketRpcSession<Service>(ws);
-          engine = current;
-          current.onRpcBroken((error) => fail(ws, error));
-          store.trigger.opened({ transport: ws });
-        } catch (cause) {
-          fail(ws, cause);
-        }
+      const conn = transport.connect({
+        onOpen: () => {
+          if (activeSession === id) store.trigger.opened();
+        },
+        onEvent: (event) => {
+          if (activeSession !== id) return;
+          let tk: string;
+          try {
+            tk = topicKey(event.topic);
+          } catch (cause) {
+            store.trigger.failed({ error: toError(cause) });
+            return;
+          }
+          const keys = topicToKeys.get(tk);
+          if (keys === undefined) return;
+          for (const key of [...keys]) {
+            if (activeSession !== id) return;
+            store.trigger.synced({ key, value: event.value });
+          }
+        },
+        onError: (error) => {
+          if (activeSession === id) store.trigger.failed({ error });
+        },
+        onClose: (error) => {
+          if (activeSession === id) store.trigger.closed({ error });
+        },
       });
-      ws.addEventListener("error", () => fail(ws, new Error("WebSocket connection failed")));
-      ws.addEventListener("close", () => fail(ws, new Error("WebSocket connection closed")));
+      if (activeSession !== id) {
+        conn[Symbol.dispose]();
+        return;
+      }
+      connection = conn;
     } catch (cause) {
-      store.trigger.closed({ error: toError(cause) });
+      if (activeSession === id) store.trigger.closed({ error: toError(cause) });
     }
   }
+
   function release() {
-    const ws = socket;
-    socket = undefined;
-    engine?.[Symbol.dispose]();
-    engine = undefined;
-    if (ws !== undefined && ws.readyState < WebSocket.CLOSING) ws.close();
+    activeSession = 0;
+    keyToTopic.clear();
+    topicToKeys.clear();
+    const current = connection;
+    connection = undefined;
+    current?.[Symbol.dispose]();
   }
 
   return {

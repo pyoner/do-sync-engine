@@ -19,7 +19,10 @@ export type {
   QueryRecord,
   StringKey,
   Subscription,
+  SyncConnection,
   SyncEngineOptions,
+  SyncTransport,
+  SyncTransportHandlers,
   Topic,
   Topics,
 } from "./types.ts";
