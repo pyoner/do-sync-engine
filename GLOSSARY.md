@@ -35,3 +35,7 @@ _Avoid_: Binding, watch, stream
 **Sync**:
 The act of executing a mutation and delivering fresh results to every active subscription whose query depends on a modified table.
 _Avoid_: Refresh, broadcast, dispatch
+
+**Transport**:
+A channel connecting a client to a sync engine to relay topic subscriptions, mutations, events, and errors.
+_Avoid_: Socket, RPC client, bridge
