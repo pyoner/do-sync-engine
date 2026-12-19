@@ -75,6 +75,18 @@ export function parseServerMessage(value: unknown): ServerMessage | null {
   return null;
 }
 
+export function decodeClientMessage(data: unknown, codec: Codec): ClientMessage {
+  if (!isWireData(data)) {
+    throw new TypeError("Unsupported WebSocket message data");
+  }
+  const decoded = codec.decode(data);
+  const message = parseClientMessage(decoded);
+  if (message === null) {
+    throw new TypeError("Invalid sync message");
+  }
+  return message;
+}
+
 export function toError(cause: unknown): Error {
   return cause instanceof Error ? cause : new Error(String(cause), { cause });
 }

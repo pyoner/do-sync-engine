@@ -1,10 +1,18 @@
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
 import { createWebSocketTransport, type ClientSocket } from "../src/client.ts";
-import type { FixtureMutations, FixtureQueries } from "./cloudflare-worker.ts";
+import type {
+  ComposableSyncObject,
+  FixtureMutations,
+  FixtureQueries,
+} from "./cloudflare-worker.ts";
 
 const worker = exports as unknown as {
   default: { fetch(request: Request): Promise<Response> };
+};
+const { COMPOSABLE_SYNC_OBJECT } = env as {
+  COMPOSABLE_SYNC_OBJECT: DurableObjectNamespace<ComposableSyncObject>;
 };
 
 function createTrackedClient(socket: WebSocket) {
@@ -68,7 +76,7 @@ async function connect(path = "/") {
   return { ...client, socket };
 }
 
-describe("Durable Object plain WebSocket transport", () => {
+describe("Durable Object WebSocket Hibernation transport", () => {
   it("rejects non-WebSocket requests", async () => {
     const response = await worker.default.fetch(new Request("https://example.com"));
     expect([response.status, await response.text()]).toEqual([
@@ -93,19 +101,61 @@ describe("Durable Object plain WebSocket transport", () => {
     }
   });
 
-  it("composes upgradeWebSocket alongside regular HTTP routes", async () => {
+  it("composes WebSocketHub alongside HTTP routes and persists attachments", async () => {
     const health = await worker.default.fetch(new Request("https://example.com/composable/health"));
     expect([health.status, await health.text()]).toEqual([200, "ok"]);
 
     const { conn, events, waitFor, socket } = await connect("/composable/ws");
+    const stub = COMPOSABLE_SYNC_OBJECT.getByName("default");
     try {
       const key = `comp-${crypto.randomUUID()}`;
       conn.subscribe({ name: "counter", params: [key] });
       await waitFor(() => events.some((e) => (e.value as { value: number }).value === 0));
 
+      const subscribed = await runInDurableObject(stub, (_instance, state) => {
+        const sockets = state.getWebSockets("do-sync-engine");
+        return sockets.map((ws) => ws.deserializeAttachment() as { topics: unknown[] });
+      });
+      expect(
+        subscribed.some((att) =>
+          att.topics.some(
+            (t) =>
+              typeof t === "object" &&
+              t !== null &&
+              "name" in t &&
+              t.name === "counter" &&
+              "params" in t &&
+              Array.isArray(t.params) &&
+              t.params[0] === key,
+          ),
+        ),
+      ).toBe(true);
+
       conn.sync("increment", [key, 3]);
       await waitFor(() => events.some((e) => (e.value as { value: number }).value === 3));
       expect(events).toHaveLength(2);
+
+      conn.unsubscribe({ name: "counter", params: [key] });
+      // Wait for a subsequent message round-trip so unsubscribe is processed before inspection.
+      conn.sync("increment", [key, 1]);
+      const unsubscribed = await runInDurableObject(stub, (_instance, state) => {
+        return state
+          .getWebSockets("do-sync-engine")
+          .map((ws) => ws.deserializeAttachment() as { topics: unknown[] });
+      });
+      expect(
+        unsubscribed.every(
+          (att) =>
+            !att.topics.some(
+              (t) =>
+                typeof t === "object" &&
+                t !== null &&
+                "params" in t &&
+                Array.isArray(t.params) &&
+                t.params[0] === key,
+            ),
+        ),
+      ).toBe(true);
     } finally {
       conn[Symbol.dispose]();
       socket.close();

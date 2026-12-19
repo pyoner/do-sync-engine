@@ -10,7 +10,7 @@ declare global {
 import { DurableObject } from "cloudflare:workers";
 import { SyncEngine } from "@do-sync-engine/core";
 import type { Mutation, Query } from "@do-sync-engine/core";
-import { DurableObjectWebSocket, upgradeWebSocket } from "../src/index.ts";
+import { DurableObjectWebSocket, WebSocketHub } from "../src/index.ts";
 
 export type FixtureQueries = {
   counter: Query<[string], { key: string; value: number }>;
@@ -65,18 +65,30 @@ export class FixtureSyncObject extends DurableObjectWebSocket<
 }
 
 export class ComposableSyncObject extends DurableObject<Cloudflare.Env> {
-  readonly #engine: SyncEngine<FixtureQueries, FixtureMutations>;
+  readonly #hub: WebSocketHub<FixtureQueries, FixtureMutations>;
 
   constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
     super(ctx, env);
-    this.#engine = createFixtureEngine(ctx);
+    this.#hub = new WebSocketHub(ctx, createFixtureEngine(ctx));
   }
 
   fetch(request: Request): Response {
     if (new URL(request.url).pathname === "/composable/health") {
       return new Response("ok", { status: 200 });
     }
-    return upgradeWebSocket(this.#engine, request);
+    return this.#hub.upgrade(request);
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    this.#hub.webSocketMessage(ws, message);
+  }
+
+  webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void {
+    this.#hub.webSocketClose(ws, code, reason, wasClean);
+  }
+
+  webSocketError(ws: WebSocket, error: unknown): void {
+    this.#hub.webSocketError(ws, error);
   }
 }
 

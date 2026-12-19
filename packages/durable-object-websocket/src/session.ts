@@ -1,9 +1,8 @@
 import { topicKey } from "@do-sync-engine/core";
 import type { MutationRecord, QueryRecord, Subscription, SyncEngine } from "@do-sync-engine/core";
 import {
-  isWireData,
+  decodeClientMessage,
   jsonCodec,
-  parseClientMessage,
   toError,
   type Codec,
   type ServerMessage,
@@ -66,22 +65,12 @@ export class SocketSession<
 
   #onMessage(event: SocketMessageEvent): void {
     if (this.#disposed) return;
-    if (!isWireData(event.data)) {
-      this.#sendError(new TypeError("Unsupported WebSocket message data"));
-      return;
-    }
 
-    let decoded: unknown;
+    let message;
     try {
-      decoded = this.#codec.decode(event.data);
+      message = decodeClientMessage(event.data, this.#codec);
     } catch (error) {
       this.#sendError(error);
-      return;
-    }
-
-    const message = parseClientMessage(decoded);
-    if (message === null) {
-      this.#sendError(new TypeError("Invalid sync message"));
       return;
     }
 

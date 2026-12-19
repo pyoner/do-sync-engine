@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 import { SyncEngine, type Mutation, type Query } from "@do-sync-engine/core";
 import { createWebSocketTransport, type ClientSocket } from "../src/client.ts";
+import {
+  WebSocketHub,
+  type HibernatingSocket,
+  type HibernationContext,
+} from "../src/hibernation.ts";
 import type { Codec, WireData } from "../src/protocol.ts";
 import { SocketSession, type ServerSocket } from "../src/session.ts";
 
@@ -364,5 +369,421 @@ describe("SocketSession and client transport (in-process)", () => {
       // @ts-expect-error — wrong mutation param type
       conn.sync("bump", ["extra"]);
     }
+  });
+});
+
+function createFakeHibernationContext() {
+  const byTag = new Map<string, Set<HibernatingSocket>>();
+  return {
+    acceptWebSocket(ws: HibernatingSocket, tags: string[] = []) {
+      for (const tag of tags) {
+        const set = byTag.get(tag) ?? new Set();
+        set.add(ws);
+        byTag.set(tag, set);
+      }
+    },
+    getWebSockets(tag?: string): readonly HibernatingSocket[] {
+      if (tag !== undefined) return [...(byTag.get(tag) ?? [])];
+      const all = new Set<HibernatingSocket>();
+      for (const set of byTag.values()) {
+        for (const ws of set) all.add(ws);
+      }
+      return [...all];
+    },
+    remove(ws: HibernatingSocket) {
+      for (const set of byTag.values()) set.delete(ws);
+    },
+  } satisfies HibernationContext & { remove(ws: HibernatingSocket): void };
+}
+
+function createFakeHibernatingSocket(options?: {
+  onSend?: (data: WireData) => void;
+  onSerialize?: (value: unknown) => void;
+}) {
+  let attachment: unknown = null;
+  const messages: string[] = [];
+  const closeCalls: Array<{ code?: number; reason?: string }> = [];
+  const ws: HibernatingSocket = {
+    send: (data) => {
+      options?.onSend?.(data);
+      messages.push(String(data));
+    },
+    close: (code?: number, reason?: string) => {
+      closeCalls.push({ code, reason });
+    },
+    serializeAttachment: (value) => {
+      options?.onSerialize?.(value);
+      attachment = structuredClone(value);
+    },
+    deserializeAttachment: () => structuredClone(attachment),
+  };
+  return {
+    ws,
+    messages,
+    closeCalls,
+    getAttachment: () => structuredClone(attachment) as { topics: unknown[] } | null,
+    parseMessages: () => messages.map((m) => JSON.parse(m) as Record<string, unknown>),
+  };
+}
+
+describe("WebSocketHub hibernation (in-process)", () => {
+  it("evicts and rehydrates subscriptions silently on wake", () => {
+    const ctx = createFakeHibernationContext();
+    const socket = createFakeHibernatingSocket();
+    ctx.acceptWebSocket(socket.ws, ["do-sync-engine"]);
+    socket.ws.serializeAttachment({ topics: [] });
+
+    let value = 10;
+    const makeEngine = () =>
+      new SyncEngine({
+        queries: { value: { tables: ["v"], run: () => value } },
+        mutations: {
+          set: {
+            tables: ["v"],
+            run: (next: number) => {
+              value = next;
+            },
+          },
+        },
+      });
+
+    const engine1 = makeEngine();
+    const hub1 = new WebSocketHub(ctx, engine1);
+    hub1.webSocketMessage(
+      socket.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "value", params: [] } }),
+    );
+    expect(socket.parseMessages()).toEqual([
+      { type: "event", topic: { name: "value", params: [] }, value: 10 },
+    ]);
+    expect(socket.getAttachment()).toEqual({ topics: [{ name: "value", params: [] }] });
+
+    // Simulate DO eviction: drop engine1 & hub1 completely, wake fresh engine2 & hub2.
+    const engine2 = makeEngine();
+    const hub2 = new WebSocketHub(ctx, engine2);
+    // Silent rehydration: no duplicate snapshot sent on wake.
+    expect(socket.parseMessages()).toHaveLength(1);
+
+    // Unchanged write is deduplicated against the seeded wake fingerprint.
+    engine2.sync("set", [10]);
+    expect(socket.parseMessages()).toHaveLength(1);
+
+    // Changed write pushes immediately to the rehydrated socket.
+    engine2.sync("set", [20]);
+    expect(socket.parseMessages()).toEqual([
+      { type: "event", topic: { name: "value", params: [] }, value: 10 },
+      { type: "event", topic: { name: "value", params: [] }, value: 20 },
+    ]);
+
+    hub2[Symbol.dispose]();
+  });
+
+  it("handles post-wake unsubscribe, reserved close codes, and webSocketError", () => {
+    const ctx = createFakeHibernationContext();
+    const s1 = createFakeHibernatingSocket();
+    const s2 = createFakeHibernatingSocket();
+    const s3 = createFakeHibernatingSocket();
+    for (const s of [s1, s2, s3]) {
+      ctx.acceptWebSocket(s.ws, ["do-sync-engine"]);
+      s.ws.serializeAttachment({ topics: [{ name: "value", params: [] }] });
+    }
+
+    let value = 1;
+    let queryRuns = 0;
+    const engine = new SyncEngine({
+      queries: {
+        value: {
+          tables: ["v"],
+          run: () => {
+            queryRuns += 1;
+            return value;
+          },
+        },
+      },
+      mutations: {
+        inc: {
+          tables: ["v"],
+          run: () => {
+            value += 1;
+          },
+        },
+      },
+    });
+    const hub = new WebSocketHub(ctx, engine);
+
+    hub.webSocketMessage(
+      s1.ws,
+      JSON.stringify({ type: "unsubscribe", topic: { name: "value", params: [] } }),
+    );
+    expect(s1.getAttachment()).toEqual({ topics: [] });
+
+    // Reserved codes 1005/1006 must call close() without arguments.
+    hub.webSocketClose(s2.ws, 1005, "", false);
+    expect(s2.closeCalls).toEqual([{ code: undefined, reason: undefined }]);
+    expect(s2.getAttachment()).toEqual({ topics: [] });
+
+    hub.webSocketError(s3.ws, new Error("boom"));
+    expect(s3.getAttachment()).toEqual({ topics: [] });
+
+    const runsAfterCleanup = queryRuns;
+    engine.sync("inc", []);
+    expect(queryRuns).toBe(runsAfterCleanup);
+    hub[Symbol.dispose]();
+  });
+
+  it("rolls back cleanly on attachment overflow without leaving orphan subscriptions", () => {
+    const ctx = createFakeHibernationContext();
+    let rejectNext = false;
+    const socket = createFakeHibernatingSocket({
+      onSerialize: () => {
+        if (rejectNext) throw new Error("attachment exceeds 16 KB");
+      },
+    });
+    ctx.acceptWebSocket(socket.ws, ["do-sync-engine"]);
+    socket.ws.serializeAttachment({ topics: [] });
+
+    let otherRuns = 0;
+    let value = 0;
+    const engine = new SyncEngine({
+      queries: {
+        a: { tables: ["a"], run: () => value },
+        b: {
+          tables: ["b"],
+          run: () => {
+            otherRuns += 1;
+            return value;
+          },
+        },
+      },
+      mutations: {
+        touchB: {
+          tables: ["b"],
+          run: () => {
+            value += 1;
+          },
+        },
+      },
+    });
+    const hub = new WebSocketHub(ctx, engine);
+
+    hub.webSocketMessage(
+      socket.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "a", params: [] } }),
+    );
+    rejectNext = true;
+    hub.webSocketMessage(
+      socket.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "b", params: [] } }),
+    );
+
+    expect(otherRuns).toBe(0);
+    expect(socket.getAttachment()).toEqual({ topics: [{ name: "a", params: [] }] });
+    expect(socket.parseMessages().at(-1)).toMatchObject({
+      type: "error",
+      message: "attachment exceeds 16 KB",
+    });
+
+    engine.sync("touchB", []);
+    expect(otherRuns).toBe(0);
+    hub[Symbol.dispose]();
+  });
+
+  it("restores previous attachment when subscribe fails", () => {
+    const ctx = createFakeHibernationContext();
+    const socket = createFakeHibernatingSocket();
+    ctx.acceptWebSocket(socket.ws, ["do-sync-engine"]);
+    socket.ws.serializeAttachment({ topics: [] });
+
+    let failB = false;
+    let n = 0;
+    const engine = new SyncEngine({
+      queries: {
+        a: { tables: ["a"], run: () => n },
+        b: {
+          tables: ["b"],
+          run: () => {
+            if (failB) throw new Error("b failed");
+            return n;
+          },
+        },
+      },
+      mutations: {
+        incA: {
+          tables: ["a"],
+          run: () => {
+            n += 1;
+          },
+        },
+      },
+    });
+    const hub = new WebSocketHub(ctx, engine);
+
+    hub.webSocketMessage(
+      socket.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "a", params: [] } }),
+    );
+    failB = true;
+    hub.webSocketMessage(
+      socket.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "b", params: [] } }),
+    );
+
+    expect(socket.getAttachment()).toEqual({ topics: [{ name: "a", params: [] }] });
+    expect(socket.parseMessages().at(-1)).toMatchObject({
+      type: "error",
+      name: "QueryExecutionError",
+    });
+
+    engine.sync("incA", []);
+    expect(socket.parseMessages().at(-1)).toEqual({
+      type: "event",
+      topic: { name: "a", params: [] },
+      value: 1,
+    });
+    hub[Symbol.dispose]();
+  });
+
+  it("prunes removed queries on wake without failing sibling sockets", () => {
+    const ctx = createFakeHibernationContext();
+    const socket = createFakeHibernatingSocket();
+    const healthy = createFakeHibernatingSocket();
+    ctx.acceptWebSocket(socket.ws, ["do-sync-engine"]);
+    ctx.acceptWebSocket(healthy.ws, ["do-sync-engine"]);
+    socket.ws.serializeAttachment({
+      topics: [
+        { name: "removedQuery", params: [] },
+        { name: "live", params: [] },
+      ],
+    });
+    healthy.ws.serializeAttachment({ topics: [{ name: "live", params: [] }] });
+
+    let n = 0;
+    const engine = new SyncEngine({
+      queries: { live: { tables: ["live"], run: () => n } },
+      mutations: {
+        inc: {
+          tables: ["live"],
+          run: () => {
+            n += 1;
+          },
+        },
+      },
+    });
+    const hub = new WebSocketHub(ctx, engine);
+
+    expect(socket.getAttachment()).toEqual({ topics: [{ name: "live", params: [] }] });
+    expect(socket.parseMessages()).toEqual([
+      { type: "error", name: "UnknownQueryError", message: "Unknown query: removedQuery" },
+    ]);
+    expect(healthy.parseMessages()).toEqual([]);
+
+    engine.sync("inc", []);
+    expect(socket.parseMessages().at(-1)).toEqual({
+      type: "event",
+      topic: { name: "live", params: [] },
+      value: 1,
+    });
+    expect(healthy.parseMessages()).toEqual([
+      { type: "event", topic: { name: "live", params: [] }, value: 1 },
+    ]);
+    hub[Symbol.dispose]();
+  });
+
+  it("isolates sockets by tag across multiple hubs", () => {
+    const ctx = createFakeHibernationContext();
+    const alpha = createFakeHibernatingSocket();
+    const beta = createFakeHibernatingSocket();
+    ctx.acceptWebSocket(alpha.ws, ["alpha"]);
+    ctx.acceptWebSocket(beta.ws, ["beta"]);
+    alpha.ws.serializeAttachment({ topics: [{ name: "value", params: [] }] });
+    beta.ws.serializeAttachment({ topics: [{ name: "value", params: [] }] });
+
+    let a = 0;
+    let b = 0;
+    const engineA = new SyncEngine({
+      queries: { value: { tables: ["v"], run: () => a } },
+      mutations: { inc: { tables: ["v"], run: () => void (a += 1) } },
+    });
+    const engineB = new SyncEngine({
+      queries: { value: { tables: ["v"], run: () => b } },
+      mutations: { inc: { tables: ["v"], run: () => void (b += 10) } },
+    });
+
+    const hubA = new WebSocketHub(ctx, engineA, { tag: "alpha" });
+    const hubB = new WebSocketHub(ctx, engineB, { tag: "beta" });
+
+    engineA.sync("inc", []);
+    engineB.sync("inc", []);
+    expect(alpha.parseMessages()).toEqual([
+      { type: "event", topic: { name: "value", params: [] }, value: 1 },
+    ]);
+    expect(beta.parseMessages()).toEqual([
+      { type: "event", topic: { name: "value", params: [] }, value: 10 },
+    ]);
+
+    hubA[Symbol.dispose]();
+    hubB[Symbol.dispose]();
+  });
+
+  it("self-cleans dead hibernating sockets without disrupting siblings", () => {
+    const ctx = createFakeHibernationContext();
+    let sends = 0;
+    const dead = createFakeHibernatingSocket({
+      onSend: () => {
+        sends += 1;
+        if (sends > 1) throw new Error("broken pipe");
+      },
+    });
+    const healthy = createFakeHibernatingSocket();
+    ctx.acceptWebSocket(dead.ws, ["do-sync-engine"]);
+    ctx.acceptWebSocket(healthy.ws, ["do-sync-engine"]);
+    dead.ws.serializeAttachment({ topics: [] });
+    healthy.ws.serializeAttachment({ topics: [] });
+
+    let n = 0;
+    let queryRuns = 0;
+    const engine = new SyncEngine({
+      queries: {
+        value: {
+          tables: ["v"],
+          run: () => {
+            queryRuns += 1;
+            return n;
+          },
+        },
+      },
+      mutations: {
+        inc: {
+          tables: ["v"],
+          run: () => {
+            n += 1;
+          },
+        },
+      },
+    });
+    const hub = new WebSocketHub(ctx, engine);
+
+    hub.webSocketMessage(
+      dead.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "value", params: [] } }),
+    );
+    hub.webSocketMessage(
+      healthy.ws,
+      JSON.stringify({ type: "subscribe", topic: { name: "value", params: [] } }),
+    );
+
+    engine.sync("inc", []);
+    expect(healthy.parseMessages().at(-1)).toEqual({
+      type: "event",
+      topic: { name: "value", params: [] },
+      value: 1,
+    });
+    expect(dead.getAttachment()).toEqual({ topics: [] });
+
+    hub.webSocketClose(healthy.ws, 1000, "done", true);
+    const runsAfterAllDead = queryRuns;
+    engine.sync("inc", []);
+    expect(queryRuns).toBe(runsAfterAllDead);
+    hub[Symbol.dispose]();
   });
 });

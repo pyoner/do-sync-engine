@@ -1,42 +1,37 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MutationRecord, QueryRecord, SyncEngine } from "@do-sync-engine/core";
-import { SocketSession, type SocketSessionOptions } from "./session";
-
-export function upgradeWebSocket<Q extends QueryRecord, M extends MutationRecord>(
-  engine: SyncEngine<Q, M>,
-  request: Request,
-  options?: SocketSessionOptions,
-): Response {
-  if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-    return new Response("This endpoint only accepts WebSocket requests.", { status: 400 });
-  }
-  const pair = new WebSocketPair();
-  const server = pair[1];
-  server.accept();
-  new SocketSession(engine, server, options);
-  return new Response(null, { status: 101, webSocket: pair[0] });
-}
+import { WebSocketHub, type WebSocketHubOptions } from "./hibernation";
 
 export abstract class DurableObjectWebSocket<
   Env,
   Q extends QueryRecord,
   M extends MutationRecord,
 > extends DurableObject<Env> {
-  readonly #engine: SyncEngine<Q, M>;
-  readonly #options?: SocketSessionOptions;
+  readonly #hub: WebSocketHub<Q, M>;
 
   protected constructor(
     ctx: DurableObjectState,
     env: Env,
     initialize: () => SyncEngine<Q, M>,
-    options?: SocketSessionOptions,
+    options?: WebSocketHubOptions,
   ) {
     super(ctx, env);
-    this.#engine = initialize();
-    this.#options = options;
+    this.#hub = new WebSocketHub(ctx, initialize(), options);
   }
 
   fetch(request: Request): Response {
-    return upgradeWebSocket(this.#engine, request, this.#options);
+    return this.#hub.upgrade(request);
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    this.#hub.webSocketMessage(ws, message);
+  }
+
+  webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): void {
+    this.#hub.webSocketClose(ws, code, reason, wasClean);
+  }
+
+  webSocketError(ws: WebSocket, error: unknown): void {
+    this.#hub.webSocketError(ws, error);
   }
 }
