@@ -1,12 +1,8 @@
 import { describe, expect, test } from "vite-plus/test";
 import { DatabaseSync } from "node:sqlite";
-import { createAdapter } from "../src/index.ts";
+import { createAdapter, extractTables, SqlAdapterError } from "../src/index.ts";
 import { fixtures, operations, type Fixture } from "./fixture.ts";
 
-function expectOk<T>(value: T): Exclude<T, Error> {
-  if (value instanceof Error) throw value;
-  return value as Exclude<T, Error>;
-}
 function database(setup?: Fixture["setup"]): DatabaseSync {
   const db = new DatabaseSync(":memory:");
   if (setup) {
@@ -27,17 +23,21 @@ for (const operation of operations) {
     const fixture = fixtures(operation);
     for (const testData of fixture.testData) {
       test(testData.sql, () => {
+        expect(extractTables(testData.sql)).toEqual(new Set(testData.tables));
+
         const db = database(fixture.setup);
         try {
-          const op = expectOk(expectOk(createAdapter(db))(testData.sql));
-          expect(op.tables).toEqual(new Set(testData.tables));
-          const result = op.run(...(testData.params ?? []));
+          const sql = createAdapter(db);
+          const params = testData.params ?? [];
           if (operation === "select") {
-            expect(result).toBeInstanceOf(Array);
-          } else if (typeof result === "object" && result !== null && "changes" in result) {
-            expect(result.changes).toBeGreaterThan(0);
+            const op = sql.query(testData.sql);
+            expect(op.tables).toEqual(new Set(testData.tables));
+            expect(op.run(...params)).toBeInstanceOf(Array);
           } else {
-            throw new TypeError("SQLite mutation returned no changes");
+            const op = sql.mutation(testData.sql);
+            expect(op.tables).toEqual(new Set(testData.tables));
+            const result = op.run(...params);
+            expect(result.rowsAffected).toBeGreaterThan(0);
           }
         } finally {
           db.close();
@@ -47,26 +47,45 @@ for (const operation of operations) {
   });
 }
 
-test("executes through Cloudflare SqlStorage", () => {
+test("normalizes Cloudflare SqlStorage rows and mutation metadata", () => {
   const calls: unknown[][] = [];
-  const adapter = expectOk(
-    createAdapter({
-      exec(sql: string, ...params: unknown[]) {
-        calls.push([sql, ...params]);
-        return { rowsWritten: 1 };
-      },
-    }),
-  );
-  expect(expectOk(adapter("SELECT * FROM users")).run("Ada")).toEqual({ rowsWritten: 1 });
-  expect(calls).toEqual([["SELECT * FROM users", "Ada"]]);
+  const sql = createAdapter({
+    exec(statement: string, ...params: unknown[]) {
+      calls.push([statement, ...params]);
+      if (statement.startsWith("SELECT changes()")) {
+        return { toArray: () => [{ rowsAffected: 2, lastInsertRowid: 9 }] };
+      }
+      return { toArray: () => [{ id: 1, name: "Ada" }], rowsWritten: 2 };
+    },
+  });
+
+  expect(sql.query("SELECT * FROM users WHERE name = ?").run("Ada")).toEqual([
+    { id: 1, name: "Ada" },
+  ]);
+  expect(sql.mutation("INSERT INTO users (name) VALUES (?)").run("Grace")).toEqual({
+    rowsAffected: 2,
+    lastInsertRowid: 9,
+  });
+  expect(calls).toEqual([
+    ["SELECT * FROM users WHERE name = ?", "Ada"],
+    ["INSERT INTO users (name) VALUES (?)", "Grace"],
+    ["SELECT changes() AS rowsAffected, last_insert_rowid() AS lastInsertRowid"],
+  ]);
 });
 
-test("rejects unsupported SQL and databases", () => {
+test("throws SqlAdapterError on invalid SQL, mismatched operation kind, and invalid db", () => {
+  expect(() => extractTables("")).toThrow(SqlAdapterError);
+  expect(() => extractTables("CREATE TABLE users (id integer)")).toThrow(SqlAdapterError);
+  expect(() => createAdapter(Object.create(null))).toThrow(SqlAdapterError);
+
   const db = database();
   try {
-    expect(expectOk(createAdapter(db))("CREATE TABLE users (id integer)")).toBeInstanceOf(Error);
+    const sql = createAdapter(db);
+    expect(() => sql.query("CREATE TABLE users (id integer)")).toThrow(SqlAdapterError);
+    expect(() => sql.query("DELETE FROM users")).toThrow(SqlAdapterError);
+    expect(() => sql.mutation("SELECT * FROM users")).toThrow(SqlAdapterError);
+    expect(() => sql.query("SELECT * FROM missing").run()).toThrow(SqlAdapterError);
   } finally {
     db.close();
   }
-  expect(createAdapter(Object.create(null))).toBeInstanceOf(Error);
 });

@@ -1,77 +1,124 @@
-import * as errore from "errore";
 import type { Mutation, Query } from "@do-sync-engine/core";
-import { deleteTables } from "./delete.ts";
-import { insertTables } from "./insert.ts";
-import { selectTables } from "./select.ts";
-import { updateTables } from "./update.ts";
-import { operationOf } from "./rules.ts";
+import { extractTables, parseSql, SqlAdapterError, type SqlOperationKind } from "./tables.ts";
 
-export class SqlAdapterError extends errore.createTaggedError({
-  name: "SqlAdapterError",
-  message: "$reason",
-}) {}
+export { extractTables, SqlAdapterError };
+export type { SqlOperationKind };
 
 export type SqlValue = string | number | boolean | null | bigint | Uint8Array;
 export type SqlRow = Record<string, SqlValue>;
-export interface MutationMetadata {
-  rowsAffected: number;
-  lastInsertRowid: number | bigint | null;
-}
-export interface SqlDatabase {
-  query(sql: string, ...params: SqlValue[]): SqlRow[];
-  execute(sql: string, ...params: SqlValue[]): MutationMetadata;
-}
-export type SqlParameter = string | number | null;
+export type SqlParameter = string | number | null | bigint | Uint8Array;
+export type MutationMetadata = {
+  readonly rowsAffected: number;
+  readonly lastInsertRowid: number | bigint | null;
+};
+
 export type NodeSqliteDatabase = {
   prepare(sql: string): {
-    all(...params: SqlParameter[]): unknown;
-    run(...params: SqlParameter[]): unknown;
+    all(...params: SqlParameter[]): unknown[];
+    run(...params: SqlParameter[]): { changes: number | bigint; lastInsertRowid: number | bigint };
   };
 };
-export type CloudflareSqlStorage = { exec(sql: string, ...params: SqlParameter[]): unknown };
-export type SqlAdapterDatabase = NodeSqliteDatabase | CloudflareSqlStorage;
-export type SqlOperation = Query<SqlParameter[], unknown> | Mutation<SqlParameter[], unknown>;
-export type SqlAdapter = (sql: string) => SqlOperation | SqlAdapterError;
 
-export function createAdapter(db: SqlAdapterDatabase): SqlAdapter | SqlAdapterError {
+export type CloudflareSqlCursor = {
+  toArray(): unknown[];
+  readonly rowsWritten?: number;
+};
+
+export type CloudflareSqlStorage = {
+  exec(sql: string, ...params: SqlParameter[]): CloudflareSqlCursor;
+};
+
+export type SqlAdapterDatabase = NodeSqliteDatabase | CloudflareSqlStorage;
+
+export interface SqlAdapter {
+  query<Params extends readonly SqlParameter[] = SqlParameter[], Row = SqlRow>(
+    sql: string,
+  ): Query<Params, Row[]>;
+  mutation<Params extends readonly SqlParameter[] = SqlParameter[]>(
+    sql: string,
+  ): Mutation<Params, MutationMetadata>;
+}
+
+function isNodeSqlite(db: SqlAdapterDatabase): db is NodeSqliteDatabase {
+  return "prepare" in db && typeof db.prepare === "function";
+}
+
+export function createAdapter(db: SqlAdapterDatabase): SqlAdapter {
   if (
-    (!("prepare" in db) || typeof db.prepare !== "function") &&
-    (!("exec" in db) || typeof db.exec !== "function")
-  )
-    return new SqlAdapterError({
-      reason: "createAdapter() requires a Node SQLite database or Cloudflare SqlStorage",
-    });
-  return (sql) => {
-    if (typeof sql !== "string" || sql.trim() === "")
-      return new SqlAdapterError({ reason: "SQL adapter requires a SQL string" });
-    const operation = operationOf(sql);
-    const tables =
-      operation === "select"
-        ? selectTables(sql)
-        : operation === "update"
-          ? updateTables(sql)
-          : operation === "insert"
-            ? insertTables(sql)
-            : operation === "delete"
-              ? deleteTables(sql)
-              : undefined;
-    if (!tables || tables.length === 0)
-      return new SqlAdapterError({ reason: "SQL adapter could not read SQL table metadata" });
-    return {
-      tables: new Set(tables),
-      run(...params: SqlParameter[]) {
-        return errore.try({
-          try: () => {
-            if ("prepare" in db && typeof db.prepare === "function") {
-              const statement = db.prepare(sql);
-              return operation === "select" ? statement.all(...params) : statement.run(...params);
+    db === null ||
+    typeof db !== "object" ||
+    ((!("prepare" in db) || typeof db.prepare !== "function") &&
+      (!("exec" in db) || typeof db.exec !== "function"))
+  ) {
+    throw new SqlAdapterError(
+      "createAdapter() requires a Node SQLite database or Cloudflare SqlStorage",
+    );
+  }
+
+  return {
+    query<Params extends readonly SqlParameter[] = SqlParameter[], Row = SqlRow>(
+      sql: string,
+    ): Query<Params, Row[]> {
+      const { kind, tables } = parseSql(sql);
+      if (kind !== "select") {
+        throw new SqlAdapterError("adapter.query() requires a SELECT statement");
+      }
+      return {
+        tables,
+        run(...params: Params): Row[] {
+          try {
+            if (isNodeSqlite(db)) return db.prepare(sql).all(...params) as Row[];
+            return db.exec(sql, ...params).toArray() as Row[];
+          } catch (cause) {
+            throw new SqlAdapterError("SQL execution failed", { cause });
+          }
+        },
+      };
+    },
+    mutation<Params extends readonly SqlParameter[] = SqlParameter[]>(
+      sql: string,
+    ): Mutation<Params, MutationMetadata> {
+      const { kind, tables } = parseSql(sql);
+      if (kind === "select") {
+        throw new SqlAdapterError(
+          "adapter.mutation() requires an INSERT, UPDATE, or DELETE statement",
+        );
+      }
+      return {
+        tables,
+        run(...params: Params): MutationMetadata {
+          try {
+            if (isNodeSqlite(db)) {
+              const result = db.prepare(sql).run(...params);
+              return {
+                rowsAffected: Number(result.changes),
+                lastInsertRowid: result.lastInsertRowid ?? null,
+              };
             }
-            if ("exec" in db) return db.exec(sql, ...params);
-            return new SqlAdapterError({ reason: "Unsupported SQL database" });
-          },
-          catch: (cause) => new SqlAdapterError({ reason: "SQL execution failed", cause }),
-        });
-      },
-    };
+            const cursor = db.exec(sql, ...params);
+            const meta = db
+              .exec("SELECT changes() AS rowsAffected, last_insert_rowid() AS lastInsertRowid")
+              .toArray()[0] as { rowsAffected?: unknown; lastInsertRowid?: unknown } | undefined;
+            if (
+              meta !== undefined &&
+              (typeof meta.rowsAffected === "number" || typeof meta.rowsAffected === "bigint")
+            ) {
+              const rowid = meta.lastInsertRowid;
+              return {
+                rowsAffected: Number(meta.rowsAffected),
+                lastInsertRowid:
+                  typeof rowid === "number" || typeof rowid === "bigint" ? rowid : null,
+              };
+            }
+            return {
+              rowsAffected: Number(cursor.rowsWritten ?? 0),
+              lastInsertRowid: null,
+            };
+          } catch (cause) {
+            throw new SqlAdapterError("SQL execution failed", { cause });
+          }
+        },
+      };
+    },
   };
 }

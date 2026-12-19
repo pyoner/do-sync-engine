@@ -6,11 +6,6 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { MutationExecutionError, QueryExecutionError, SyncEngine } from "@do-sync-engine/core";
 import { adapter, DrizzleAdapterError } from "../src/index.ts";
 
-function expectOk<T>(value: T): Exclude<T, Error> {
-  if (value instanceof Error) throw value;
-  return value as Exclude<T, Error>;
-}
-
 const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
@@ -25,115 +20,164 @@ function database() {
 }
 
 afterEach(() => {
-  for (const database of databases.splice(0)) database.close();
+  for (const db of databases.splice(0)) db.close();
 });
 
 describe("Drizzle SQLite adapter", () => {
   test("adapts and runs a real select builder", () => {
     const db = database();
     db.insert(users).values({ name: "Ada" }).run();
-    const query = expectOk(adapter(db.select().from(users).where(eq(users.name, "Ada"))));
+    const query = adapter(db.select().from(users).where(eq(users.name, "Ada")));
 
     expect(query.tables).toEqual(new Set(["users"]));
-    const result = expectOk(query.run());
+    const result = query.run();
     expect(result).toEqual([{ id: 1, name: "Ada" }]);
     expect(result).not.toBeInstanceOf(Promise);
   });
 
+  test("adapts and runs a parameterized select builder", () => {
+    const db = database();
+    db.insert(users)
+      .values([{ name: "Ada" }, { name: "Grace" }])
+      .run();
+    const query = adapter(
+      db
+        .select()
+        .from(users)
+        .where(eq(users.name, sql.placeholder("name"))),
+    );
+
+    expect(query.tables).toEqual(new Set(["users"]));
+    expect(query.run({ name: "Grace" })).toEqual([{ id: 2, name: "Grace" }]);
+  });
+
   test("adapts and runs a real insert builder", () => {
     const db = database();
-    const mutation = expectOk(adapter(db.insert(users).values({ name: sql.placeholder("name") })));
+    const mutation = adapter(db.insert(users).values({ name: sql.placeholder("name") }));
 
     expect(mutation.tables).toEqual(new Set(["users"]));
-    expect(expectOk(mutation.run({ name: "Ada" })).changes).toBe(1);
+    expect(mutation.run({ name: "Ada" }).changes).toBe(1);
     expect(db.select().from(users).all()).toEqual([{ id: 1, name: "Ada" }]);
   });
 
   test("adapts and runs a real update builder", () => {
     const db = database();
     db.insert(users).values({ name: "Ada" }).run();
-    const mutation = expectOk(
-      adapter(db.update(users).set({ name: "Grace" }).where(eq(users.id, 1))),
-    );
+    const mutation = adapter(db.update(users).set({ name: "Grace" }).where(eq(users.id, 1)));
+
     expect(mutation.tables).toEqual(new Set(["users"]));
-    expect(expectOk(mutation.run()).changes).toBe(1);
+    expect(mutation.run().changes).toBe(1);
     expect(db.select().from(users).all()).toEqual([{ id: 1, name: "Grace" }]);
   });
 
   test("adapts and runs a real delete builder", () => {
     const db = database();
     db.insert(users).values({ name: "Ada" }).run();
-    const mutation = expectOk(adapter(db.delete(users).where(eq(users.id, 1))));
+    const mutation = adapter(db.delete(users).where(eq(users.id, 1)));
 
     expect(mutation.tables).toEqual(new Set(["users"]));
-    expect(expectOk(mutation.run()).changes).toBe(1);
+    expect(mutation.run().changes).toBe(1);
     expect(db.select().from(users).all()).toEqual([]);
   });
 
-  test("returns an error value when execution fails", () => {
-    const failingBuilder = {
+  test("throws DrizzleAdapterError on prepare, async, metadata, and execution failures", () => {
+    const prepareCause = new Error("prepare failed");
+    try {
+      adapter({
+        _: { tableName: "users", result: [] },
+        prepare: () => {
+          throw prepareCause;
+        },
+      });
+      expect.unreachable("expected DrizzleAdapterError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(DrizzleAdapterError);
+      expect((error as Error).cause).toBe(prepareCause);
+    }
+
+    expect(() =>
+      adapter({
+        _: { tableName: "users", result: [] },
+        prepare: () => ({
+          resultKind: "async" as const,
+          queryMetadata: { tables: ["users"] },
+          execute: () => ({ sync: () => [] }),
+        }),
+      }),
+    ).toThrow(DrizzleAdapterError);
+
+    expect(() =>
+      adapter({
+        _: { tableName: "users", result: [] },
+        prepare: () => ({
+          resultKind: "sync" as const,
+          execute: () => ({ sync: () => [] }),
+        }),
+      }),
+    ).toThrow(DrizzleAdapterError);
+
+    const execCause = new Error("database unavailable");
+    const failingQuery = adapter({
       _: { tableName: "users", result: [] as Array<{ id: number }> },
       prepare: () => ({
         resultKind: "sync" as const,
         queryMetadata: { tables: ["users"] },
         execute: () => ({
           sync: () => {
-            throw new Error("database unavailable");
+            throw execCause;
           },
         }),
       }),
-    };
-    const query = expectOk(adapter(failingBuilder));
-    expect(query.run()).toBeInstanceOf(Error);
+    });
+    try {
+      failingQuery.run();
+      expect.unreachable("expected DrizzleAdapterError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(DrizzleAdapterError);
+      expect((error as Error).cause).toBe(execCause);
+    }
   });
 
-  test("integrates with SyncEngine and wraps returned DrizzleAdapterError values", () => {
+  test("integrates with SyncEngine and wraps DrizzleAdapterError as cause", () => {
     const db = database();
-    const allUsers = expectOk(adapter(db.select().from(users)));
-    const addUser = expectOk(adapter(db.insert(users).values({ name: sql.placeholder("name") })));
-    const updateUser = expectOk(
-      adapter(
-        db
-          .update(users)
-          .set({ name: sql.placeholder("name") })
-          .where(eq(users.id, sql.placeholder("id"))),
-      ),
-    );
-    const deleteUser = expectOk(
-      adapter(db.delete(users).where(eq(users.id, sql.placeholder("id")))),
-    );
-    const failingQuery = expectOk(
-      adapter({
-        _: { tableName: "users", result: [] as Array<{ id: number }> },
-        prepare: () => ({
-          resultKind: "sync" as const,
-          queryMetadata: { tables: ["users"] },
-          execute: () => ({
-            sync: () => {
-              throw new Error("read failed");
-            },
-          }),
-        }),
-      }),
-    );
-    const failingMutation = expectOk(
-      adapter({
-        _: { table: "users", result: { changes: 0 } },
-        prepare: () => ({
-          resultKind: "sync" as const,
-          queryMetadata: { tables: ["users"] },
-          execute: () => ({
-            sync: () => {
-              throw new Error("write failed");
-            },
-          }),
-        }),
-      }),
-    );
-
     const engine = new SyncEngine({
-      queries: { allUsers, failingQuery },
-      mutations: { addUser, updateUser, deleteUser, failingMutation },
+      queries: {
+        allUsers: adapter(db.select().from(users)),
+        failingQuery: adapter({
+          _: { tableName: "users", result: [] as Array<{ id: number }> },
+          prepare: () => ({
+            resultKind: "sync" as const,
+            queryMetadata: { tables: ["users"] },
+            execute: () => ({
+              sync: () => {
+                throw new Error("read failed");
+              },
+            }),
+          }),
+        }),
+      },
+      mutations: {
+        addUser: adapter(db.insert(users).values({ name: sql.placeholder("name") })),
+        updateUser: adapter(
+          db
+            .update(users)
+            .set({ name: sql.placeholder("name") })
+            .where(eq(users.id, sql.placeholder("id"))),
+        ),
+        deleteUser: adapter(db.delete(users).where(eq(users.id, sql.placeholder("id")))),
+        failingMutation: adapter({
+          _: { table: "users", result: { changes: 0 } },
+          prepare: () => ({
+            resultKind: "sync" as const,
+            queryMetadata: { tables: ["users"] },
+            execute: () => ({
+              sync: () => {
+                throw new Error("write failed");
+              },
+            }),
+          }),
+        }),
+      },
     });
 
     const snapshots: Array<Array<{ id: number; name: string }>> = [];

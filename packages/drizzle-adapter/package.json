@@ -29,8 +29,7 @@
     "prepublishOnly": "vp run build"
   },
   "dependencies": {
-    "@do-sync-engine/core": "workspace:*",
-    "errore": "catalog:"
+    "@do-sync-engine/core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.1.1",

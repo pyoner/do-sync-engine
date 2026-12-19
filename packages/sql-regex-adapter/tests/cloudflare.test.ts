@@ -5,10 +5,6 @@ import { createAdapter } from "../src/index.ts";
 import type { FixtureDatabase } from "./cloudflare-worker.ts";
 import { fixtures, operations } from "./fixture.ts";
 
-function expectOk<T>(value: T): Exclude<T, Error> {
-  if (value instanceof Error) throw value;
-  return value as Exclude<T, Error>;
-}
 const { FIXTURE_DATABASE } = env as {
   FIXTURE_DATABASE: DurableObjectNamespace<FixtureDatabase>;
 };
@@ -22,17 +18,16 @@ for (const operation of operations) {
         await runInDurableObject(stub, (_instance, state) => {
           for (const statement of fixture.setup.database) state.storage.sql.exec(statement);
           for (const statement of fixture.setup.seed) state.storage.sql.exec(statement);
-          const op = expectOk(expectOk(createAdapter(state.storage.sql))(testData.sql));
-          expect(op.tables).toEqual(new Set(testData.tables));
-          const result = op.run(...(testData.params ?? [])) as {
-            rowsWritten: number;
-            toArray(): unknown[];
-          };
-          const rows = result.toArray();
+          const sql = createAdapter(state.storage.sql);
+          const params = testData.params ?? [];
           if (operation === "select") {
-            expect(rows.length).toBeGreaterThan(0);
+            const op = sql.query(testData.sql);
+            expect(op.tables).toEqual(new Set(testData.tables));
+            expect(op.run(...params).length).toBeGreaterThan(0);
           } else {
-            expect(result.rowsWritten).toBeGreaterThan(0);
+            const op = sql.mutation(testData.sql);
+            expect(op.tables).toEqual(new Set(testData.tables));
+            expect(op.run(...params).rowsAffected).toBeGreaterThan(0);
           }
         });
       });

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 import { DatabaseSync } from "node:sqlite";
-import { createAdapter, SqlAdapterError, type SqlRow } from "../src/index.ts";
+import {
+  createAdapter,
+  SqlAdapterError,
+  type MutationMetadata,
+  type SqlRow,
+} from "../src/index.ts";
 import { MutationExecutionError, QueryExecutionError, SyncEngine } from "@do-sync-engine/core";
 import type { ListenerEvent, Mutation, Query } from "@do-sync-engine/core";
-
-function expectOk<T>(value: T): Exclude<T, Error> {
-  if (value instanceof Error) throw value;
-  return value as Exclude<T, Error>;
-}
 
 type FixtureQueries = {
   allUsers: Query<[], SqlRow[]>;
@@ -15,8 +15,8 @@ type FixtureQueries = {
   postsOnly: Query<[], SqlRow[]>;
 };
 type FixtureMutations = {
-  insertUser: Mutation<[string], unknown>;
-  updateUserName: Mutation<[string, number], unknown>;
+  insertUser: Mutation<[string], MutationMetadata>;
+  updateUserName: Mutation<[string, number], MutationMetadata>;
 };
 
 function setupDb(storage: DatabaseSync) {
@@ -32,26 +32,20 @@ describe("sql-regex-adapter with SyncEngine", () => {
   let allUsers: Query<[], SqlRow[]>;
   let userById: Query<[number], SqlRow[]>;
   let postsOnly: Query<[], SqlRow[]>;
-  let insertUser: Mutation<[string], unknown>;
-  let updateUserName: Mutation<[string, number], unknown>;
+  let insertUser: Mutation<[string], MutationMetadata>;
+  let updateUserName: Mutation<[string, number], MutationMetadata>;
   let engine: SyncEngine<FixtureQueries, FixtureMutations>;
 
   beforeEach(() => {
     storage = new DatabaseSync(":memory:");
     setupDb(storage);
-    const sql = expectOk(createAdapter(storage));
+    const sql = createAdapter(storage);
 
-    allUsers = expectOk(sql("SELECT * FROM users ORDER BY id")) as Query<[], SqlRow[]>;
-    userById = expectOk(sql("SELECT * FROM users WHERE id = ?")) as Query<[number], SqlRow[]>;
-    postsOnly = expectOk(sql("SELECT * FROM posts ORDER BY id")) as Query<[], SqlRow[]>;
-    insertUser = expectOk(sql("INSERT INTO users (name) VALUES (?)")) as Mutation<
-      [string],
-      unknown
-    >;
-    updateUserName = expectOk(sql("UPDATE users SET name = ? WHERE id = ?")) as Mutation<
-      [string, number],
-      unknown
-    >;
+    allUsers = sql.query<[]>("SELECT * FROM users ORDER BY id");
+    userById = sql.query<[number]>("SELECT * FROM users WHERE id = ?");
+    postsOnly = sql.query<[]>("SELECT * FROM posts ORDER BY id");
+    insertUser = sql.mutation<[string]>("INSERT INTO users (name) VALUES (?)");
+    updateUserName = sql.mutation<[string, number]>("UPDATE users SET name = ? WHERE id = ?");
 
     engine = new SyncEngine({
       queries: { allUsers, userById, postsOnly },
@@ -69,8 +63,8 @@ describe("sql-regex-adapter with SyncEngine", () => {
       events.push(event);
     });
 
-    engine.sync("insertUser", ["charlie"]);
-
+    const meta = engine.sync("insertUser", ["charlie"]);
+    expect(meta.rowsAffected).toBe(1);
     expect(events).toHaveLength(2);
     expect(events[0]?.value).toEqual([
       { id: 1, name: "alice" },
@@ -112,17 +106,16 @@ describe("sql-regex-adapter with SyncEngine", () => {
     unsubPosts();
   });
 
-  test("wraps returned SqlAdapterError values in QueryExecutionError and MutationExecutionError", () => {
-    const sql = expectOk(createAdapter(storage));
-    const brokenQuery = expectOk(sql("SELECT missing_col FROM users")) as Query<[], SqlRow[]>;
-    const brokenMutation = expectOk(sql("UPDATE users SET missing_col = ?")) as Mutation<
-      [string],
-      unknown
-    >;
-
+  test("wraps thrown SqlAdapterError values in QueryExecutionError and MutationExecutionError", () => {
+    const sql = createAdapter(storage);
     const brokenEngine = new SyncEngine({
-      queries: { allUsers, brokenQuery },
-      mutations: { brokenMutation },
+      queries: {
+        allUsers,
+        brokenQuery: sql.query<[]>("SELECT missing_col FROM users"),
+      },
+      mutations: {
+        brokenMutation: sql.mutation<[string]>("UPDATE users SET missing_col = ?"),
+      },
     });
     const events: SqlRow[][] = [];
     const unsubscribe = brokenEngine.subscribe({ name: "allUsers", params: [] }, ({ value }) => {

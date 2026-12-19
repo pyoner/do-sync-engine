@@ -1,4 +1,3 @@
-import * as errore from "errore";
 import type { BaseParams, Mutation, Query } from "@do-sync-engine/core";
 
 type SQLiteBuilder = { _: { result: unknown }; prepare(): unknown };
@@ -15,51 +14,45 @@ type PreparedInternals = {
   execute(...params: unknown[]): { sync(): unknown };
 };
 
-export class DrizzleAdapterError extends errore.createTaggedError({
-  name: "DrizzleAdapterError",
-  message: "$reason",
-}) {}
+export class DrizzleAdapterError extends Error {
+  override readonly name = "DrizzleAdapterError";
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+  }
+}
 
 export function adapter<Builder extends SelectBuilder>(
   builder: Builder,
-):
-  | Query<PreparedExecuteParams<Builder> & BaseParams, ExecuteResult<Builder> | DrizzleAdapterError>
-  | DrizzleAdapterError;
+): Query<PreparedExecuteParams<Builder> & BaseParams, ExecuteResult<Builder>>;
 export function adapter<Builder extends MutationBuilder>(
   builder: Builder,
-):
-  | Mutation<
-      PreparedExecuteParams<Builder> & BaseParams,
-      ExecuteResult<Builder> | DrizzleAdapterError
-    >
-  | DrizzleAdapterError;
+): Mutation<PreparedExecuteParams<Builder> & BaseParams, ExecuteResult<Builder>>;
 export function adapter(builder: { prepare(): unknown }) {
-  const prepared = errore.try({
-    try: () => builder.prepare() as PreparedInternals,
-    catch: (cause) =>
-      new DrizzleAdapterError({
-        reason: "adapter() could not prepare Drizzle SQLite builder",
-        cause,
-      }),
-  });
-  if (prepared instanceof Error) return prepared;
-  if (prepared.resultKind !== "sync")
-    return new DrizzleAdapterError({
-      reason: "adapter() requires a synchronous Drizzle SQLite builder",
-    });
+  let prepared: PreparedInternals;
+  try {
+    prepared = builder.prepare() as PreparedInternals;
+  } catch (cause) {
+    throw new DrizzleAdapterError("adapter() could not prepare Drizzle SQLite builder", { cause });
+  }
+  if (prepared.resultKind !== "sync") {
+    throw new DrizzleAdapterError("adapter() requires a synchronous Drizzle SQLite builder");
+  }
   const tables = prepared.queryMetadata?.tables;
   if (
     !Array.isArray(tables) ||
     !tables.every((table): table is string => typeof table === "string")
-  )
-    return new DrizzleAdapterError({ reason: "adapter() could not read Drizzle table metadata" });
+  ) {
+    throw new DrizzleAdapterError("adapter() could not read Drizzle table metadata");
+  }
   return {
     tables: new Set(tables),
     run(...params: unknown[]) {
-      return errore.try({
-        try: () => prepared.execute(...params).sync(),
-        catch: (cause) => new DrizzleAdapterError({ reason: "Drizzle execution failed", cause }),
-      });
+      try {
+        return prepared.execute(...params).sync();
+      } catch (cause) {
+        throw new DrizzleAdapterError("Drizzle execution failed", { cause });
+      }
     },
   };
 }

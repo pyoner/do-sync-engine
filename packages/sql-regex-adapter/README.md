@@ -1,27 +1,29 @@
 # @do-sync-engine/sql-regex-adapter
 
-Turn plain SQL strings into `@do-sync-engine/core` queries and mutations. It reads `SELECT`, `INSERT`, `UPDATE` and `DELETE` statements with regular expressions to find the affected tables, so no SQL parser or extra dependency is needed. Works with Cloudflare Durable Object SQL storage and Node SQLite.
+Zero-dependency SQL table extractor and SQLite adapter for `@do-sync-engine/core`. It parses `SELECT`, `INSERT`, `UPDATE`, and `DELETE` statements with regular expressions to detect affected tables (ignoring comments, string literals, and CTEs), and normalizes execution results across Node SQLite and Cloudflare Durable Object `SqlStorage`.
 
 ## Usage
 
 ```ts
 import { SyncEngine } from "@do-sync-engine/core";
-import { createAdapter } from "@do-sync-engine/sql-regex-adapter";
+import { createAdapter, extractTables } from "@do-sync-engine/sql-regex-adapter";
 
-// `db` is a Node SQLite database or Cloudflare Durable Object `ctx.storage.sql`.
-const adapt = createAdapter(db);
-if (adapt instanceof Error) throw adapt;
+// Pure table extraction (no database required):
+const tables = extractTables("SELECT * FROM todos ORDER BY id"); // ReadonlySet { "todos" }
 
-const allTodos = adapt("SELECT * FROM todos ORDER BY id");
-const addTodo = adapt("INSERT INTO todos (title) VALUES (?)");
-if (allTodos instanceof Error) throw allTodos;
-if (addTodo instanceof Error) throw addTodo;
-
-// allTodos.tables is Set { "todos" }; pass both to SyncEngine.
-const engine = new SyncEngine({ queries: { allTodos }, mutations: { addTodo } });
+// Normalized queries and mutations for Node SQLite or Cloudflare DO `ctx.storage.sql`:
+const sql = createAdapter(db);
+const engine = new SyncEngine({
+  queries: {
+    allTodos: sql.query<[], Todo>("SELECT * FROM todos ORDER BY id"),
+  },
+  mutations: {
+    addTodo: sql.mutation<[string]>("INSERT INTO todos (title) VALUES (?)"),
+  },
+});
 ```
 
-Unsupported SQL returns a `SqlAdapterError` instead of throwing.
+`sql.query()` returns `Row[]` and `sql.mutation()` returns `{ rowsAffected, lastInsertRowid }` on both runtimes. Invalid databases, unsupported SQL, mismatched operation kinds, and execution errors throw `SqlAdapterError`.
 
 ## Development
 
