@@ -47,8 +47,7 @@ describe("TodoStore Capnweb WebSocket transport", () => {
     const client = newWebSocketRpcSession<Service<TodoQueries, TodoMutations>>(socket);
 
     try {
-      const topic = await client.createTopic("allTodos", []);
-      if (topic instanceof Error) throw topic;
+      const topic = { name: "allTodos", params: [] } as const;
 
       const events: Array<{ value: TodoSummary[] }> = [];
       const waiters = new Set<() => void>();

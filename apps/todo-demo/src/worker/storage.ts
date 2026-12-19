@@ -1,4 +1,3 @@
-import { toTables } from "@do-sync-engine/core";
 import {
   createAdapter,
   type MutationMetadata,
@@ -20,7 +19,7 @@ export class DurableObjectSqlStorage implements SqlDatabase {
       throw new Error("Invalid SQL storage configuration", { cause: adapter });
     const operation = adapter(statement);
     if (operation instanceof Error) throw new Error("Invalid static SQL", { cause: operation });
-    return toTables([...operation.tables]);
+    return operation.tables;
   }
   query(sql: string, ...params: SqlValue[]): SqlRow[] {
     return this.sql.exec(sql, ...params).toArray() as SqlRow[];

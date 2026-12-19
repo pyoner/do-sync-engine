@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { MutationRecord, QueryRecord, SyncEngineInterface } from "@do-sync-engine/core";
+import type { MutationRecord, QueryRecord, SyncEngine } from "@do-sync-engine/core";
 import { newWebSocketRpcSession } from "capnweb";
 import { SocketService } from "./service";
 
@@ -8,13 +8,9 @@ export abstract class DurableObjectWebSocket<
   Q extends QueryRecord,
   M extends MutationRecord,
 > extends DurableObject<Env> {
-  readonly #engine: SyncEngineInterface<WebSocket, Q, M, Disposable>;
+  readonly #engine: SyncEngine<Q, M>;
 
-  protected constructor(
-    ctx: DurableObjectState,
-    env: Env,
-    initialize: () => SyncEngineInterface<WebSocket, Q, M, Disposable>,
-  ) {
+  protected constructor(ctx: DurableObjectState, env: Env, initialize: () => SyncEngine<Q, M>) {
     super(ctx, env);
     this.#engine = initialize();
   }
@@ -26,7 +22,7 @@ export abstract class DurableObjectWebSocket<
     const pair = new WebSocketPair();
     const server = pair[1];
     server.accept();
-    const service = new SocketService(this.#engine, server);
+    const service = new SocketService(this.#engine);
     const session = newWebSocketRpcSession(server, service);
     session.onRpcBroken(() => service[Symbol.dispose]());
     return new Response(null, { status: 101, webSocket: pair[0] });

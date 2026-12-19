@@ -3,7 +3,8 @@ import { afterEach, describe, expect, test } from "vite-plus/test";
 import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-sqlite";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { adapter } from "../src/index.ts";
+import { MutationExecutionError, QueryExecutionError, SyncEngine } from "@do-sync-engine/core";
+import { adapter, DrizzleAdapterError } from "../src/index.ts";
 
 function expectOk<T>(value: T): Exclude<T, Error> {
   if (value instanceof Error) throw value;
@@ -84,5 +85,84 @@ describe("Drizzle SQLite adapter", () => {
     };
     const query = expectOk(adapter(failingBuilder));
     expect(query.run()).toBeInstanceOf(Error);
+  });
+
+  test("integrates with SyncEngine and wraps returned DrizzleAdapterError values", () => {
+    const db = database();
+    const allUsers = expectOk(adapter(db.select().from(users)));
+    const addUser = expectOk(adapter(db.insert(users).values({ name: sql.placeholder("name") })));
+    const updateUser = expectOk(
+      adapter(
+        db
+          .update(users)
+          .set({ name: sql.placeholder("name") })
+          .where(eq(users.id, sql.placeholder("id"))),
+      ),
+    );
+    const deleteUser = expectOk(
+      adapter(db.delete(users).where(eq(users.id, sql.placeholder("id")))),
+    );
+    const failingQuery = expectOk(
+      adapter({
+        _: { tableName: "users", result: [] as Array<{ id: number }> },
+        prepare: () => ({
+          resultKind: "sync" as const,
+          queryMetadata: { tables: ["users"] },
+          execute: () => ({
+            sync: () => {
+              throw new Error("read failed");
+            },
+          }),
+        }),
+      }),
+    );
+    const failingMutation = expectOk(
+      adapter({
+        _: { table: "users", result: { changes: 0 } },
+        prepare: () => ({
+          resultKind: "sync" as const,
+          queryMetadata: { tables: ["users"] },
+          execute: () => ({
+            sync: () => {
+              throw new Error("write failed");
+            },
+          }),
+        }),
+      }),
+    );
+
+    const engine = new SyncEngine({
+      queries: { allUsers, failingQuery },
+      mutations: { addUser, updateUser, deleteUser, failingMutation },
+    });
+
+    const snapshots: Array<Array<{ id: number; name: string }>> = [];
+    const unsubscribe = engine.subscribe({ name: "allUsers", params: [] }, ({ value }) => {
+      snapshots.push(value);
+    });
+    expect(snapshots).toEqual([[]]);
+
+    engine.sync("addUser", [{ name: "Ada" }]);
+    engine.sync("updateUser", [{ id: 1, name: "Grace" }]);
+    engine.sync("deleteUser", [{ id: 1 }]);
+    expect(snapshots).toEqual([[], [{ id: 1, name: "Ada" }], [{ id: 1, name: "Grace" }], []]);
+
+    try {
+      engine.subscribe({ name: "failingQuery", params: [] }, () => {});
+      expect.unreachable("expected QueryExecutionError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(QueryExecutionError);
+      expect((error as Error).cause).toBeInstanceOf(DrizzleAdapterError);
+    }
+
+    try {
+      engine.sync("failingMutation", []);
+      expect.unreachable("expected MutationExecutionError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(MutationExecutionError);
+      expect((error as Error).cause).toBeInstanceOf(DrizzleAdapterError);
+    }
+    expect(snapshots).toHaveLength(4);
+    unsubscribe();
   });
 });

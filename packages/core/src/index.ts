@@ -1,29 +1,25 @@
-export { toTables } from "./helpers";
-export { SyncEngine } from "./engine";
-
+export { topicKey } from "./canonical.ts";
+export { SyncEngine } from "./engine.ts";
 export {
   MutationExecutionError,
   QueryExecutionError,
   UnknownMutationError,
   UnknownQueryError,
-} from "./errors";
+} from "./errors.ts";
 
 export type {
   BaseParams,
-  Branded,
+  Listener,
+  ListenerEvent,
   Mutation,
   MutationRecord,
   OpParams,
   OpResult,
-  Listener,
-  ListenerEvent,
   Query,
   QueryRecord,
   StringKey,
-  Table,
   Subscription,
-  SyncEngineInterface,
   SyncEngineOptions,
   Topic,
   Topics,
-} from "./types";
+} from "./types.ts";

@@ -53,8 +53,11 @@ function createListener<T>() {
   };
 }
 
-function createDisposableRpcListener(onDispose: () => void): RpcListener {
-  const owned = Object.assign((_event: unknown) => {}, {
+function createDisposableRpcListener(
+  onDispose: () => void,
+  onEvent?: (event: unknown) => void,
+): RpcListener {
+  const owned = Object.assign((event: unknown) => onEvent?.(event), {
     [Symbol.dispose]: onDispose,
   });
   return Object.assign((_event: unknown) => {}, {
@@ -89,8 +92,7 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     const { client, socket } = await connect();
     try {
       const key = `sub-${crypto.randomUUID()}`;
-      const topic = await client.createTopic("counter", [key]);
-      if (topic instanceof Error) throw topic;
+      const topic = { name: "counter", params: [key] } as const;
 
       const { record, listener, wait } = createListener<{
         value: { key: string; value: number };
@@ -118,16 +120,14 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     const second = await connect();
     try {
       const key = `multi-${crypto.randomUUID()}`;
-      const topic = await first.client.createTopic("counter", [key]);
-      if (topic instanceof Error) throw topic;
+      const topic = { name: "counter", params: [key] } as const;
+      const equivalentTopic = { name: "counter", params: [key] } as const;
 
       const firstListener = createListener<{ value: { key: string; value: number } }>();
       const otherSocketListener = createListener<{ value: { key: string; value: number } }>();
 
       expect(await subscribeWithStub(first.client, topic, firstListener.listener)).toBeUndefined();
       await firstListener.wait((e) => e.value.value === 0);
-      const equivalentTopic = await second.client.createTopic("counter", [key]);
-      if (equivalentTopic instanceof Error) throw equivalentTopic;
       expect(
         await subscribeWithStub(second.client, equivalentTopic, otherSocketListener.listener),
       ).toBeUndefined();
@@ -151,12 +151,9 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     try {
       const key1 = `unsub1-${crypto.randomUUID()}`;
       const key2 = `unsub2-${crypto.randomUUID()}`;
-      const topic1 = await client.createTopic("counter", [key1]);
-      const topic2 = await client.createTopic("counter", [key2]);
-      const unknownTopic = await client.createTopic("counter", ["unknown"]);
-      if (topic1 instanceof Error || topic2 instanceof Error || unknownTopic instanceof Error) {
-        throw new Error("Topic error");
-      }
+      const topic1 = { name: "counter", params: [key1] } as const;
+      const topic2 = { name: "counter", params: [key2] } as const;
+      const unknownTopic = { name: "counter", params: ["unknown"] } as const;
 
       const cb1 = createListener<{ value: { key: string; value: number } }>();
       const cb2 = createListener<{ value: { key: string; value: number } }>();
@@ -165,12 +162,12 @@ describe("Durable Object Capnweb WebSocket transport", () => {
       await cb1.wait((e) => e.value.value === 0);
       await cb2.wait((e) => e.value.value === 0);
 
-      expect(await client.unsubscribe(topic1)).toBeUndefined();
+      expect(await client.unsubscribe({ name: "counter", params: [key1] })).toBeUndefined();
       await client.sync("increment", [key1, 1]);
       await client.sync("increment", [key2, 5]);
       await cb2.wait((e) => e.value.value === 5);
       expect(cb1.record.events).toHaveLength(1);
-      expect(cb2.record.events).toHaveLength(3);
+      expect(cb2.record.events).toHaveLength(2);
 
       expect(await client.unsubscribe(topic2)).toBeUndefined();
       expect(await client.unsubscribe(unknownTopic)).toBeUndefined();
@@ -186,8 +183,7 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     const idle = await connect();
     try {
       const key = `iso-${crypto.randomUUID()}`;
-      const topic = await first.client.createTopic("counter", [key]);
-      if (topic instanceof Error) throw topic;
+      const topic = { name: "counter", params: [key] } as const;
 
       const cb1 = createListener<{ value: { key: string; value: number } }>();
       const cb2 = createListener<{ value: { key: string; value: number } }>();
@@ -212,75 +208,106 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     }
   });
 
-  it("disposes replaced and failed RPC listeners", async () => {
+  it("disposes replaced and failed RPC listeners", () => {
     type DirectQueries = { value: Query<[], number> };
-    const pair = new WebSocketPair();
-    const server = pair[1];
-    server.accept();
+    type DirectMutations = { bump: { tables: string[]; run(): void } };
     let shouldFail = false;
-    const engine = new SyncEngine<WebSocket, DirectQueries, {}, Disposable>({
+    let current = 0;
+    let queryRuns = 0;
+    const engine = new SyncEngine<DirectQueries, DirectMutations>({
       queries: {
         value: {
-          tables: new Set(),
+          tables: ["value"],
           run: () => {
+            queryRuns += 1;
             if (shouldFail) throw new Error("query failed");
-            return 0;
+            return current;
           },
         },
       },
-      mutations: {},
+      mutations: {
+        bump: {
+          tables: ["value"],
+          run: () => {
+            current += 1;
+          },
+        },
+      },
     });
-    const service = new SocketService<DirectQueries, {}>(engine, server);
-    const topic = engine.createTopic("value", []);
-    if (topic instanceof Error) throw topic;
+    const service = new SocketService(engine);
+    const topic = { name: "value", params: [] } as const;
     const disposed: string[] = [];
-    const first = createDisposableRpcListener(() => disposed.push("first"));
-    const second = createDisposableRpcListener(() => disposed.push("second"));
+    const seen: string[] = [];
+    const first = createDisposableRpcListener(
+      () => disposed.push("first"),
+      () => seen.push("first"),
+    );
+    const second = createDisposableRpcListener(
+      () => disposed.push("second"),
+      () => seen.push("second"),
+    );
     const failing = createDisposableRpcListener(() => disposed.push("failing"));
 
     try {
       expect(service.subscribe(topic, first)).toBeUndefined();
       expect(disposed).toEqual([]);
+      expect(seen).toEqual(["first"]);
 
       shouldFail = true;
       expect(service.subscribe(topic, failing)).toBeInstanceOf(Error);
       expect(disposed).toEqual(["failing"]);
-      expect([...engine.subscriptions(topic)]).toHaveLength(1);
-      const [activeSub] = [...engine.subscriptions(topic)];
-      expect(activeSub?.listener).toBeDefined();
 
       shouldFail = false;
+      expect(service.sync("bump", [])).toBeUndefined();
+      expect(seen).toEqual(["first", "first"]);
+
       expect(service.subscribe(topic, second)).toBeUndefined();
       expect(disposed).toEqual(["failing", "first"]);
-      expect([...engine.subscriptions(topic)]).toHaveLength(1);
+      expect(seen).toEqual(["first", "first", "second"]);
+
+      expect(service.sync("bump", [])).toBeUndefined();
+      expect(seen).toEqual(["first", "first", "second", "second"]);
 
       expect(service.unsubscribe(topic)).toBeUndefined();
       expect(disposed).toEqual(["failing", "first", "second"]);
-      expect([...engine.subscriptions(topic)]).toHaveLength(0);
+
+      const runsAfterUnsubscribe = queryRuns;
+      expect(service.sync("bump", [])).toBeUndefined();
+      expect(queryRuns).toBe(runsAfterUnsubscribe);
     } finally {
       service[Symbol.dispose]();
       first[Symbol.dispose]();
       second[Symbol.dispose]();
       failing[Symbol.dispose]();
-      server.close();
     }
   });
 
-  it("disposes socket subscriptions, asserts identity-distinct disposal on close, and rejects subscriptions after close", async () => {
-    const pair = new WebSocketPair();
-    const server = pair[1];
-    server.accept();
-    const engine = new SyncEngine<WebSocket, FixtureQueries, FixtureMutations, Disposable>({
+  it("disposes socket subscriptions on close and rejects subscriptions after close", () => {
+    let queryRuns = 0;
+    let count = 0;
+    const engine = new SyncEngine<FixtureQueries, FixtureMutations>({
       queries: {
-        counter: { tables: new Set(), run: (key) => ({ key, value: 0 }) },
-        echoParams: { tables: new Set(), run: (count, optional) => ({ count, optional }) },
+        counter: {
+          tables: ["counters"],
+          run: (key) => {
+            queryRuns += 1;
+            return { key, value: count };
+          },
+        },
+        echoParams: { tables: [], run: (value, optional) => ({ count: value, optional }) },
       },
-      mutations: { increment: { tables: new Set(), run: () => undefined } },
+      mutations: {
+        increment: {
+          tables: ["counters"],
+          run: (_key, amount) => {
+            count += amount;
+          },
+        },
+      },
     });
-    const service = new SocketService<FixtureQueries, FixtureMutations>(engine, server);
-    const topic = engine.createTopic("counter", ["cleanup"]);
-    const distinctTopic = engine.createTopic("counter", ["distinct"]);
-    if (topic instanceof Error || distinctTopic instanceof Error) throw new Error("Topic error");
+    const service = new SocketService(engine);
+    const topic = { name: "counter", params: ["cleanup"] } as const;
+    const distinctTopic = { name: "counter", params: ["distinct"] } as const;
     const disposed: string[] = [];
     const stub = createDisposableRpcListener(() => disposed.push("stub"));
     const distinctStub = createDisposableRpcListener(() => disposed.push("distinctStub"));
@@ -288,18 +315,21 @@ describe("Durable Object Capnweb WebSocket transport", () => {
     try {
       expect(service.subscribe(topic, stub)).toBeUndefined();
       expect(service.subscribe(distinctTopic, distinctStub)).toBeUndefined();
-      expect([...engine.subscriptions()]).toHaveLength(2);
+      expect(queryRuns).toBe(2);
+
       service[Symbol.dispose]();
-      expect([...engine.subscriptions()]).toHaveLength(0);
       expect(disposed).toEqual(["stub", "distinctStub"]);
+
+      expect(service.sync("increment", ["cleanup", 1])).toBeUndefined();
+      expect(queryRuns).toBe(2);
+
       const result = service.subscribe(topic, stub);
       expect(result).toBeInstanceOf(Error);
       expect((result as Error).message).toBe("WebSocket RPC session is closed");
-      expect([...engine.subscriptions()]).toHaveLength(0);
+      expect(queryRuns).toBe(2);
     } finally {
       stub[Symbol.dispose]();
       distinctStub[Symbol.dispose]();
-      server.close();
     }
   });
 
@@ -322,9 +352,8 @@ describe("Durable Object Capnweb WebSocket transport", () => {
   it("supports bigint and preserves null vs undefined topic distinction", async () => {
     const { client, socket } = await connect();
     try {
-      const topicUndef = await client.createTopic("echoParams", [1n, undefined]);
-      const topicNull = await client.createTopic("echoParams", [1n, null]);
-      if (topicUndef instanceof Error || topicNull instanceof Error) throw new Error("Topic error");
+      const topicUndef = { name: "echoParams", params: [1n, undefined] } as const;
+      const topicNull = { name: "echoParams", params: [1n, null] } as const;
 
       const cbUndef = createListener<unknown>();
       const cbNull = createListener<unknown>();
@@ -346,12 +375,6 @@ describe("Durable Object Capnweb WebSocket transport", () => {
       const dummyTopic = null as unknown as { readonly name: "counter"; readonly params: [string] };
       const dummyListener = (() => {}) as never;
 
-      // @ts-expect-error - Unknown query name
-      void dummyClient.createTopic("unknownQuery", ["val"]);
-
-      // @ts-expect-error - Wrong parameter type
-      void dummyClient.createTopic("counter", [123]);
-
       // @ts-expect-error - Event object passed instead of callable listener
       void dummyClient.subscribe(dummyTopic, { value: 123 });
 
@@ -371,8 +394,8 @@ describe("Durable Object Capnweb WebSocket transport", () => {
       void dummyService.sync("increment", ["alpha", 1]);
       void dummyService.unsubscribe(dummyTopic);
 
-      // @ts-expect-error - Service has no subscriptions method
-      void dummyService.subscriptions();
+      // @ts-expect-error - Service has no createTopic method
+      void dummyService.createTopic("counter", ["alpha"]);
 
       // @ts-expect-error - Service has no 3-argument subscribe overload
       void dummyService.subscribe(dummyTopic, dummyListener, "id");

@@ -1,255 +1,202 @@
-import * as errore from "errore";
-import { HashMap } from "@tykowale/ts-hash-map";
-import { hash } from "ohash";
+import { cloneTopic, cloneValue, fingerprint, topicKey } from "./canonical.ts";
+import { UnknownQueryError } from "./errors.ts";
 import {
-  MissingSubscriptionIdError,
-  MutationExecutionError,
-  QueryExecutionError,
-  UnknownMutationError,
-  UnknownQueryError,
-} from "./errors";
-import { assertKnownQuery, createTopic } from "./helpers";
+  normalizeOperations,
+  runMutation,
+  runQuery,
+  type NormalizedOperation,
+} from "./operations.ts";
 import type {
-  Delivery,
   Listener,
   ListenerEvent,
   MutationRecord,
   OpParams,
   OpResult,
   QueryRecord,
-  Registry,
   StringKey,
-  SyncEngineInterface,
-  SyncEngineOptions,
-  Table,
-  Topic,
-  Topics,
   Subscription,
-  Subscriptions,
-  ListenerEvents,
-} from "./types";
+  SyncEngineOptions,
+  Topic,
+} from "./types.ts";
+
+type SubscriptionEntry = {
+  readonly listener: Listener;
+  lastFingerprint: string;
+  active: boolean;
+};
+
+type TopicBucket = {
+  readonly key: string;
+  readonly topic: Topic;
+  readonly tables: ReadonlySet<string>;
+  readonly entries: Set<SubscriptionEntry>;
+};
 
 export class SyncEngine<
-  Id,
   Queries extends QueryRecord = QueryRecord,
-  Mutations extends MutationRecord = MutationRecord,
-  ListenerProperties extends object = object,
-> implements SyncEngineInterface<Id, Queries, Mutations, ListenerProperties> {
-  private readonly queries: Queries;
-  private readonly mutations: Mutations;
-  private readonly createId?: SyncEngineOptions<
-    Id,
-    Queries,
-    Mutations,
-    ListenerProperties
-  >["createId"];
-  private readonly registry: Registry<
-    Queries,
-    Id,
-    Listener<ListenerEvents<Queries>, ListenerProperties>
-  > = new HashMap();
-  private readonly delivery: Delivery<Listener<ListenerEvents<Queries>, ListenerProperties>> =
-    new WeakMap();
+  Mutations extends MutationRecord = Record<never, never>,
+> {
+  readonly #queries: Map<string, NormalizedOperation>;
+  readonly #mutations: Map<string, NormalizedOperation>;
+  readonly #buckets = new Map<string, TopicBucket>();
+  readonly #tableIndex = new Map<string, Set<TopicBucket>>();
+  readonly #pendingTables = new Set<string>();
+  #flushing = false;
 
-  constructor(options: SyncEngineOptions<Id, Queries, Mutations, ListenerProperties>) {
-    this.createId = options.createId;
-    this.queries = options.queries;
-    this.mutations = options.mutations;
+  constructor(options: SyncEngineOptions<Queries, Mutations>) {
+    this.#queries = normalizeOperations(options.queries);
+    this.#mutations = normalizeOperations(options.mutations);
   }
 
-  createTopic<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    name: Name,
-    params: Params,
-  ): Topic<Name, Params> | UnknownQueryError {
-    const knownQuery = assertKnownQuery(name, this.queries);
-    if (knownQuery instanceof Error) return knownQuery;
-    return createTopic(name, params);
-  }
-
-  subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
+  subscribe<Name extends StringKey<Queries>>(
+    topic: Topic<Name, NoInfer<OpParams<Queries[Name]>>>,
     listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
+      ListenerEvent<Topic<Name, NoInfer<OpParams<Queries[Name]>>>, NoInfer<OpResult<Queries[Name]>>>
     >,
-  ): Id | UnknownQueryError | QueryExecutionError | MissingSubscriptionIdError;
-  subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
-    id: Id,
-  ): Id | UnknownQueryError | QueryExecutionError;
-  subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
-    id?: Id,
-  ): Id | UnknownQueryError | QueryExecutionError | MissingSubscriptionIdError {
-    const listeners = this.registry.get(topic);
-    const listenerId =
-      id ??
-      (() => {
-        for (const [registeredId, registeredListener] of listeners ?? []) {
-          if (registeredListener === listener) return registeredId;
-        }
-        return this.createId?.(topic, listener);
-      })();
+  ): Subscription {
+    const queryOp = this.#queries.get(topic.name);
+    if (queryOp === undefined) throw new UnknownQueryError(topic.name);
 
-    if (listenerId === undefined) {
-      return new MissingSubscriptionIdError();
-    }
+    const key = topicKey(topic);
+    const clonedTopic = cloneTopic(topic);
+    const value = runQuery(this.#queries, clonedTopic.name, cloneValue(clonedTopic.params));
+    const initialFingerprint = fingerprint(value);
 
-    const value = this.query(topic);
-    if (value instanceof Error) return value;
+    const bucket = this.#getOrCreateBucket(key, clonedTopic, queryOp.tables);
+    const entry: SubscriptionEntry = {
+      listener: listener as Listener,
+      lastFingerprint: initialFingerprint,
+      active: true,
+    };
+    bucket.entries.add(entry);
 
-    const registeredListeners =
-      listeners ??
-      (() => {
-        const created = new Map<Id, Listener<ListenerEvents<Queries>, ListenerProperties>>();
-        this.registry.set(topic, created);
-        return created;
-      })();
-    const registered = listener as Listener<ListenerEvents<Queries>, ListenerProperties>;
-    registeredListeners.set(listenerId, registered);
-    const event = { topic, value };
-    this.delivery.set(registered, hash(event));
-    listener(event);
-    return listenerId;
-  }
-
-  unsubscribe(id: Id): void;
-  unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-    id: Id,
-  ): void;
-  unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-    listener: Listener<
-      ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-      ListenerProperties
-    >,
-  ): void;
-  unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topicOrId: Topic<Name, Params> | Id,
-    idOrListener?:
-      | Id
-      | Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>, ListenerProperties>,
-  ): void {
-    if (arguments.length === 1) {
-      for (const [topic, listeners] of this.registry.entries()) {
-        listeners.delete(topicOrId as Id);
-        if (listeners.size === 0) this.registry.delete(topic);
+    const unsubscribe = () => {
+      if (!entry.active) return;
+      entry.active = false;
+      bucket.entries.delete(entry);
+      if (bucket.entries.size === 0) {
+        this.#removeBucket(bucket);
       }
-      return;
-    }
-    const listeners = this.registry.get(topicOrId as Topic<Name, Params>);
-    if (listeners === undefined) return;
-    if (typeof idOrListener === "function") {
-      for (const [id, registeredListener] of listeners) {
-        if (registeredListener === idOrListener) listeners.delete(id);
-      }
-    } else if (idOrListener !== undefined) {
-      listeners.delete(idOrListener);
-    }
-    if (listeners.size === 0) this.registry.delete(topicOrId as Topic<Name, Params>);
-  }
+    };
 
-  protected mutate<Name extends StringKey<Mutations>, Params extends OpParams<Mutations[Name]>>(
-    mutation: Name,
-    params: Params,
-  ): Set<Table> | UnknownMutationError | MutationExecutionError {
-    const mutationDefinition = this.mutations[mutation];
-    if (mutationDefinition === undefined) return new UnknownMutationError({ mutation });
-    const result = errore.try({
-      try: () => Reflect.apply(mutationDefinition.run, mutationDefinition, params),
-      catch: (cause) => new MutationExecutionError({ cause }),
-    });
-    if (result instanceof MutationExecutionError) return result;
-    return mutationDefinition.tables;
-  }
-  protected query<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-  ): OpResult<Queries[Name]> | UnknownQueryError | QueryExecutionError {
-    const knownQuery = assertKnownQuery(topic.name, this.queries);
-    if (knownQuery instanceof Error) return knownQuery;
-    const queryDefinition = this.queries[topic.name];
-    if (queryDefinition === undefined) return new QueryExecutionError();
-    return errore.try({
-      try: () =>
-        Reflect.apply(queryDefinition.run, queryDefinition, topic.params) as OpResult<
-          Queries[Name]
-        >,
-      catch: (cause) => new QueryExecutionError({ cause }),
-    });
-  }
+    try {
+      void listener({
+        topic: cloneTopic(bucket.topic) as Topic<Name, NoInfer<OpParams<Queries[Name]>>>,
+        value: value as NoInfer<OpResult<Queries[Name]>>,
+      });
+    } catch (error) {
+      unsubscribe();
+      throw error;
+    }
 
-  protected publish<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    event: ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>,
-  ): void {
-    const listeners = this.registry.get(event.topic);
-    if (listeners === undefined) return;
-    const eventHash = hash(event);
-    for (const listener of listeners.values()) {
-      if (this.delivery.get(listener) === eventHash) continue;
-      this.delivery.set(listener, eventHash);
-      void listener(event);
-    }
-  }
-
-  subscriptions(): IterableIterator<Readonly<Subscriptions<Id, Queries, ListenerProperties>>>;
-  subscriptions<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-  ): IterableIterator<
-    Readonly<
-      Subscription<
-        Id,
-        Topic<Name, Params>,
-        Listener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>, ListenerProperties>
-      >
-    >
-  >;
-  *subscriptions(topic?: Topics<Queries>) {
-    if (topic !== undefined) {
-      const listeners = this.registry.get(topic);
-      if (listeners === undefined) return;
-      for (const [id, listener] of listeners) {
-        yield { id, topic, listener } as unknown as Readonly<
-          Subscriptions<Id, Queries, ListenerProperties>
-        >;
-      }
-      return;
-    }
-    for (const [registeredTopic, value] of this.registry) {
-      for (const [id, listener] of value) {
-        yield { id, topic: registeredTopic, listener } as unknown as Readonly<
-          Subscriptions<Id, Queries, ListenerProperties>
-        >;
-      }
-    }
+    return Object.assign(unsubscribe, { [Symbol.dispose]: unsubscribe });
   }
 
   sync<Name extends StringKey<Mutations>>(
     mutation: Name,
-    params: OpParams<Mutations[Name]>,
-  ):
-    | void
-    | UnknownQueryError
-    | UnknownMutationError
-    | MutationExecutionError
-    | QueryExecutionError {
-    const changedTables = this.mutate(mutation, params);
-    if (changedTables instanceof Error) return changedTables;
-    for (const topic of this.registry.keys()) {
-      const queryDefinition = this.queries[topic.name];
-      if (queryDefinition === undefined) continue;
-      if (![...queryDefinition.tables].some((table) => changedTables.has(table))) continue;
-      const value = this.query(topic);
-      if (value instanceof Error) return value;
-      this.publish({ topic, value });
+    params: NoInfer<OpParams<Mutations[Name]>>,
+  ): OpResult<Mutations[Name]> {
+    const { tables, result } = runMutation(this.#mutations, mutation, params);
+
+    if (this.#flushing) {
+      for (const table of tables) this.#pendingTables.add(table);
+      return result as OpResult<Mutations[Name]>;
+    }
+
+    this.#flush(tables);
+    return result as OpResult<Mutations[Name]>;
+  }
+
+  #getOrCreateBucket(key: string, topic: Topic, tables: ReadonlySet<string>): TopicBucket {
+    const existing = this.#buckets.get(key);
+    if (existing !== undefined) return existing;
+
+    const bucket: TopicBucket = {
+      key,
+      topic,
+      tables,
+      entries: new Set(),
+    };
+    this.#buckets.set(key, bucket);
+    for (const table of tables) {
+      let tableBuckets = this.#tableIndex.get(table);
+      if (tableBuckets === undefined) {
+        tableBuckets = new Set();
+        this.#tableIndex.set(table, tableBuckets);
+      }
+      tableBuckets.add(bucket);
+    }
+    return bucket;
+  }
+
+  #removeBucket(bucket: TopicBucket): void {
+    this.#buckets.delete(bucket.key);
+    for (const table of bucket.tables) {
+      const tableBuckets = this.#tableIndex.get(table);
+      if (tableBuckets === undefined) continue;
+      tableBuckets.delete(bucket);
+      if (tableBuckets.size === 0) {
+        this.#tableIndex.delete(table);
+      }
+    }
+  }
+
+  #flush(initialTables: ReadonlySet<string>): void {
+    this.#flushing = true;
+    let batchTables: ReadonlySet<string> = initialTables;
+
+    try {
+      while (true) {
+        const affected = new Set<TopicBucket>();
+        for (const table of batchTables) {
+          const tableBuckets = this.#tableIndex.get(table);
+          if (tableBuckets === undefined) continue;
+          for (const bucket of tableBuckets) {
+            if (bucket.entries.size > 0) affected.add(bucket);
+          }
+        }
+
+        // Atomic query phase: evaluate every affected topic once before notifying any listener.
+        const deliveries: Array<{
+          readonly bucket: TopicBucket;
+          readonly value: unknown;
+          readonly nextFingerprint: string;
+        }> = [];
+        for (const bucket of affected) {
+          const value = runQuery(this.#queries, bucket.topic.name, cloneValue(bucket.topic.params));
+          deliveries.push({
+            bucket,
+            value,
+            nextFingerprint: fingerprint(value),
+          });
+        }
+
+        const listenerErrors: unknown[] = [];
+        for (const { bucket, value, nextFingerprint } of deliveries) {
+          const snapshot = [...bucket.entries];
+          for (const entry of snapshot) {
+            if (!entry.active || entry.lastFingerprint === nextFingerprint) continue;
+            entry.lastFingerprint = nextFingerprint;
+            try {
+              void entry.listener({ topic: cloneTopic(bucket.topic), value });
+            } catch (error) {
+              listenerErrors.push(error);
+            }
+          }
+        }
+
+        if (listenerErrors.length === 1) throw listenerErrors[0];
+        if (listenerErrors.length > 1) {
+          throw new AggregateError(listenerErrors, "One or more listeners threw during sync");
+        }
+
+        if (this.#pendingTables.size === 0) break;
+        batchTables = new Set(this.#pendingTables);
+        this.#pendingTables.clear();
+      }
+    } finally {
+      this.#flushing = false;
+      this.#pendingTables.clear();
     }
   }
 }

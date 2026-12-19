@@ -1,5 +1,5 @@
 import { RpcStub, RpcTarget } from "capnweb";
-
+import { topicKey } from "@do-sync-engine/core";
 import type {
   Listener,
   ListenerEvent,
@@ -8,7 +8,8 @@ import type {
   OpResult,
   QueryRecord,
   StringKey,
-  SyncEngineInterface,
+  Subscription,
+  SyncEngine,
   Topic,
 } from "@do-sync-engine/core";
 
@@ -18,84 +19,90 @@ export interface Service<
   Queries extends QueryRecord = QueryRecord,
   Mutations extends MutationRecord = MutationRecord,
 > {
-  createTopic<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    name: Name,
-    params: Params,
-  ): Topic<Name, Params> | Error;
-  subscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
-    listener: RpcListener<ListenerEvent<Topic<Name, Params>, OpResult<Queries[Name]>>>,
+  subscribe<Name extends StringKey<Queries>>(
+    topic: Topic<Name, OpParams<Queries[Name]>>,
+    listener: RpcListener<
+      ListenerEvent<Topic<Name, OpParams<Queries[Name]>>, OpResult<Queries[Name]>>
+    >,
   ): void | Error;
-  unsubscribe<Name extends StringKey<Queries>, Params extends OpParams<Queries[Name]>>(
-    topic: Topic<Name, Params>,
+  unsubscribe<Name extends StringKey<Queries>>(
+    topic: Topic<Name, OpParams<Queries[Name]>>,
   ): void | Error;
-  sync<Name extends StringKey<Mutations>, Params extends OpParams<Mutations[Name]>>(
+  sync<Name extends StringKey<Mutations>>(
     mutation: Name,
-    params: Params,
+    params: OpParams<Mutations[Name]>,
   ): void | Error;
 }
+
+type ActiveSubscription = {
+  readonly subscription: Subscription;
+  readonly listener: Disposable;
+};
+
+const toError = (cause: unknown): Error =>
+  cause instanceof Error ? cause : new Error(String(cause), { cause });
 
 export class SocketService<Q extends QueryRecord, M extends MutationRecord>
   extends RpcTarget
   implements Service<Q, M>
 {
-  readonly #engine: SyncEngineInterface<WebSocket, Q, M, Disposable>;
-  readonly #socket: WebSocket;
+  readonly #engine: SyncEngine<Q, M>;
+  readonly #active = new Map<string, ActiveSubscription>();
   #disposed = false;
 
-  constructor(engine: SyncEngineInterface<WebSocket, Q, M, Disposable>, socket: WebSocket) {
+  constructor(engine: SyncEngine<Q, M>) {
     super();
     this.#engine = engine;
-    this.#socket = socket;
   }
 
-  createTopic<Name extends StringKey<Q>, Params extends OpParams<Q[Name]>>(
-    name: Name,
-    params: Params,
-  ): Topic<Name, Params> | Error {
-    return this.#engine.createTopic(name, params);
-  }
-
-  subscribe<Name extends StringKey<Q>, Params extends OpParams<Q[Name]>>(
-    topic: Topic<Name, Params>,
-    listener: RpcListener<ListenerEvent<Topic<Name, Params>, OpResult<Q[Name]>>>,
+  subscribe<Name extends StringKey<Q>>(
+    topic: Topic<Name, OpParams<Q[Name]>>,
+    listener: RpcListener<ListenerEvent<Topic<Name, OpParams<Q[Name]>>, OpResult<Q[Name]>>>,
   ): void | Error {
     if (this.#disposed) return new Error("WebSocket RPC session is closed");
 
-    const previous = [...this.#engine.subscriptions(topic)].find(({ id }) => id === this.#socket);
     const ownedListener = listener.dup();
-
-    const result = this.#engine.subscribe(topic, ownedListener, this.#socket);
-    if (result instanceof Error) {
+    try {
+      const key = topicKey(topic);
+      const subscription = this.#engine.subscribe(topic, ownedListener);
+      const previous = this.#active.get(key);
+      this.#active.set(key, { subscription, listener: ownedListener });
+      previous?.subscription();
+      previous?.listener[Symbol.dispose]();
+    } catch (error) {
       ownedListener[Symbol.dispose]();
-      return result;
+      return toError(error);
     }
-    previous?.listener[Symbol.dispose]();
   }
 
-  unsubscribe<Name extends StringKey<Q>, Params extends OpParams<Q[Name]>>(
-    topic: Topic<Name, Params>,
-  ): void | Error {
-    const previous = [...this.#engine.subscriptions(topic)].find(({ id }) => id === this.#socket);
-    if (previous === undefined) return;
-    this.#engine.unsubscribe(topic, this.#socket);
-    previous.listener[Symbol.dispose]();
+  unsubscribe<Name extends StringKey<Q>>(topic: Topic<Name, OpParams<Q[Name]>>): void | Error {
+    try {
+      const key = topicKey(topic);
+      const previous = this.#active.get(key);
+      if (previous === undefined) return;
+      this.#active.delete(key);
+      previous.subscription();
+      previous.listener[Symbol.dispose]();
+    } catch (error) {
+      return toError(error);
+    }
   }
 
-  sync<Name extends StringKey<M>, Params extends OpParams<M[Name]>>(
-    mutation: Name,
-    params: Params,
-  ): void | Error {
-    return this.#engine.sync(mutation, params);
+  sync<Name extends StringKey<M>>(mutation: Name, params: OpParams<M[Name]>): void | Error {
+    try {
+      this.#engine.sync(mutation, params);
+    } catch (error) {
+      return toError(error);
+    }
   }
 
   [Symbol.dispose](): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    const subscriptions = [...this.#engine.subscriptions()].filter(({ id }) => id === this.#socket);
-    for (const { topic, listener } of subscriptions) {
-      this.#engine.unsubscribe(topic, this.#socket);
+    for (const { subscription, listener } of this.#active.values()) {
+      subscription();
       listener[Symbol.dispose]();
     }
+    this.#active.clear();
   }
 }

@@ -1,50 +1,50 @@
 # @do-sync-engine/core
 
-Minimal engine for synchronizing query subscribers after mutations.
+Zero-dependency engine for synchronizing query subscribers after mutations.
 
 ## Usage
 
 ```ts
-import { SyncEngine, toTables } from "@do-sync-engine/core";
-import type { Mutation, Query, Table } from "@do-sync-engine/core";
+import { SyncEngine, topicKey } from "@do-sync-engine/core";
+import type { Mutation, Query } from "@do-sync-engine/core";
 
-// Define query and mutation handlers
 const queries = {
   allTodos: {
-    tables: toTables(["todos"]),
+    tables: ["todos"],
     run: () => db.query("SELECT * FROM todos ORDER BY id"),
   } satisfies Query<[], Todo[]>,
 };
 
 const mutations = {
   addTodo: {
-    tables: toTables(["todos"]),
+    tables: ["todos"],
     run: (title: string) => db.execute("INSERT INTO todos (title) VALUES (?)", title),
-  } satisfies Mutation<[string]>,
+  } satisfies Mutation<[string], unknown>,
 };
 
 const engine = new SyncEngine({ queries, mutations });
 
-// Create a canonical topic, then subscribe one or more listeners to it.
-const topic = engine.createTopic("allTodos", []);
-const listener = ({ topic, value }) => {
+// Topics are plain { name, params } objects matched structurally.
+const topic = { name: "allTodos", params: [] } as const;
+const unsubscribe = engine.subscribe(topic, ({ topic, value }) => {
   console.log(topic.name, value);
-};
-engine.subscribe(topic, listener);
+});
 
-// Sync runs the mutation and publishes results for subscribed topics whose tables overlap.
-// Listeners only receive events that differ from the last one delivered to them.
+// Returns the mutation result and notifies subscribers whose tables overlap.
 engine.sync("addTodo", ["Buy milk"]);
 
-// Unsubscribe one listener without removing the topic binding.
-engine.unsubscribe(topic, listener);
+// Unsubscribe directly or via `using subscription = engine.subscribe(...)`.
+unsubscribe();
+
+// Compute the canonical structural key for indexing topics in a Map.
+const key = topicKey(topic);
 ```
 
-A `Topic` contains the query `name` and `params`. Topic inputs are cloned when the topic is created, so later caller mutation cannot change the query inputs. Structurally equivalent topic objects share listeners, including across serialization boundaries; subscribing with a different topic object with equivalent parameters addresses the same subscription.
+A `Topic` is a plain `{ name, params }` object. Params are deep-cloned on subscribe and delivery, so caller or listener mutation cannot corrupt stored query inputs. Structurally equivalent topic objects share one query evaluation per `sync` (plain object key order is ignored, `null` and `undefined` remain distinct, and `bigint`, `Date`, `Uint8Array` slices, `Map`, and `Set` are supported).
 
-Delivery is deduplicated per listener object: the engine stores `hash(event)` (from [`ohash`](https://github.com/unjs/ohash)) of the last event sent to each listener in a `WeakMap`, and `sync` skips listeners whose last event hashes equal to the new one. `subscribe` always delivers the current value and records it, so the next unchanged `sync` is not re-sent. Entries disappear when the listener is garbage-collected.
+Delivery is deduplicated per subscription using an internal 128-bit streaming fingerprint stored in O(1) memory. `subscribe` always delivers the initial snapshot and records its fingerprint, so unchanged `sync` updates are skipped and subscribing the same listener to multiple topics never triggers alternating-topic re-sends.
 
-For full deduplication, use one listener object per topic: a listener subscribed to several topics keeps a single hash, so alternating topics can cause re-sends (never missed updates). The same listener subscribed twice to one topic under different IDs receives each event once.
+Operations must be synchronous. Core throws plain `Error` subclasses (`UnknownQueryError`, `UnknownMutationError`, `QueryExecutionError`, `MutationExecutionError` with `cause`) on unknown operations, thrown exceptions, returned `Error` values (such as adapter errors), or returned thenables.
 
 ## Development
 

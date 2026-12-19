@@ -6,7 +6,7 @@ declare global {
     }
   }
 }
-import { SyncEngine, toTables } from "@do-sync-engine/core";
+import { SyncEngine } from "@do-sync-engine/core";
 import type { Mutation, Query } from "@do-sync-engine/core";
 import { DurableObjectWebSocket } from "../src/index.ts";
 export type FixtureQueries = {
@@ -26,7 +26,7 @@ export class FixtureSyncObject extends DurableObjectWebSocket<
       );
       const queries = {
         counter: {
-          tables: toTables(["counters"]),
+          tables: ["counters"],
           run: (key: string) => ({
             key,
             value: Number(
@@ -43,7 +43,7 @@ export class FixtureSyncObject extends DurableObjectWebSocket<
       } satisfies FixtureQueries;
       const mutations = {
         increment: {
-          tables: toTables(["counters"]),
+          tables: ["counters"],
           run: (key: string, amount: number) => {
             ctx.storage.sql.exec(
               "INSERT INTO counters (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = value + excluded.value",
@@ -53,7 +53,7 @@ export class FixtureSyncObject extends DurableObjectWebSocket<
           },
         },
       } satisfies FixtureMutations;
-      return new SyncEngine<WebSocket, FixtureQueries, FixtureMutations, Disposable>({
+      return new SyncEngine({
         queries,
         mutations,
       });

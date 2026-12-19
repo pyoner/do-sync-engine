@@ -1,26 +1,39 @@
-import * as errore from "errore";
+export class UnknownQueryError extends Error {
+  override readonly name = "UnknownQueryError";
+  readonly query: string;
 
-export class UnknownQueryError extends errore.createTaggedError({
-  name: "UnknownQueryError",
-  message: "Unknown query: $query",
-}) {}
+  constructor(query: string) {
+    super(`Unknown query: ${query}`);
+    this.query = query;
+  }
+}
 
-export class UnknownMutationError extends errore.createTaggedError({
-  name: "UnknownMutationError",
-  message: "Unknown mutation: $mutation",
-}) {}
+export class UnknownMutationError extends Error {
+  override readonly name = "UnknownMutationError";
+  readonly mutation: string;
 
-export class QueryExecutionError extends errore.createTaggedError({
-  name: "QueryExecutionError",
-  message: "Query execution failed",
-}) {}
+  constructor(mutation: string) {
+    super(`Unknown mutation: ${mutation}`);
+    this.mutation = mutation;
+  }
+}
 
-export class MutationExecutionError extends errore.createTaggedError({
-  name: "MutationExecutionError",
-  message: "Mutation execution failed",
-}) {}
+export class QueryExecutionError extends Error {
+  override readonly name = "QueryExecutionError";
+  readonly query: string;
 
-export class MissingSubscriptionIdError extends errore.createTaggedError({
-  name: "MissingSubscriptionIdError",
-  message: "Missing subscription id",
-}) {}
+  constructor(query: string, options?: ErrorOptions) {
+    super(`Query execution failed: ${query}`, options);
+    this.query = query;
+  }
+}
+
+export class MutationExecutionError extends Error {
+  override readonly name = "MutationExecutionError";
+  readonly mutation: string;
+
+  constructor(mutation: string, options?: ErrorOptions) {
+    super(`Mutation execution failed: ${mutation}`, options);
+    this.mutation = mutation;
+  }
+}

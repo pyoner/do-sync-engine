@@ -1,11 +1,10 @@
 import * as errore from "errore";
-import type { Mutation, Query, Table } from "@do-sync-engine/core";
+import type { Mutation, Query } from "@do-sync-engine/core";
 import { deleteTables } from "./delete.ts";
 import { insertTables } from "./insert.ts";
 import { selectTables } from "./select.ts";
 import { updateTables } from "./update.ts";
 import { operationOf } from "./rules.ts";
-export type { Table } from "@do-sync-engine/core";
 
 export class SqlAdapterError extends errore.createTaggedError({
   name: "SqlAdapterError",
@@ -59,7 +58,7 @@ export function createAdapter(db: SqlAdapterDatabase): SqlAdapter | SqlAdapterEr
     if (!tables || tables.length === 0)
       return new SqlAdapterError({ reason: "SQL adapter could not read SQL table metadata" });
     return {
-      tables: new Set(tables as Table[]),
+      tables: new Set(tables),
       run(...params: SqlParameter[]) {
         return errore.try({
           try: () => {

@@ -45,11 +45,6 @@
     "check": "vp check",
     "prepublishOnly": "vp run build"
   },
-  "dependencies": {
-    "@tykowale/ts-hash-map": "catalog:",
-    "errore": "catalog:",
-    "ohash": "catalog:"
-  },
   "devDependencies": {
     "@types/node": "^25.6.2",
     "typescript": "^7.0.2",

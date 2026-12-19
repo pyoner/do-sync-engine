@@ -1,380 +1,742 @@
-import { expect, test } from "vite-plus/test";
-import { QueryExecutionError, SyncEngine, toTables } from "../src/index.js";
-import type {
-  BaseParams,
-  Branded,
-  Mutation,
-  Listener,
-  ListenerEvent,
-  Query,
-  SyncEngineInterface,
-  Topic,
-} from "../src/index.js";
+import { describe, expect, test } from "vite-plus/test";
+import {
+  MutationExecutionError,
+  QueryExecutionError,
+  SyncEngine,
+  topicKey,
+  UnknownMutationError,
+  UnknownQueryError,
+} from "../src/index.ts";
+import type { ListenerEvent, Mutation, Query, Topic } from "../src/index.ts";
 
-function expectOk<T>(value: T): Exclude<T, Error> {
-  if (value instanceof Error) throw value;
-  return value as Exclude<T, Error>;
-}
-
-test("exports canonical topic and listener APIs", async () => {
-  const queries = {
-    numbers: {
-      tables: toTables(["numbers"]),
-      run: () => 1,
-    } satisfies Query<[], number>,
-  };
-  const mutations = {
-    noop: {
-      tables: toTables([]),
-      run: () => ({ ok: true }),
-    } satisfies Mutation<[], { ok: boolean }>,
-  };
-  type ListenerProperties = { marker: string };
-  const engine = new SyncEngine<string, typeof queries, typeof mutations, ListenerProperties>({
-    queries,
-    mutations,
-    createId: () => crypto.randomUUID(),
-  });
-
-  if (false as boolean) {
-    const brandedString = undefined as unknown as Branded<string, "TestString">;
-    const stringValue: string = brandedString;
-    const brandedNumber = undefined as unknown as Branded<number, "TestNumber">;
-    const numberValue: number = brandedNumber;
-    const brandedBoolean = undefined as unknown as Branded<boolean, "TestBoolean">;
-    const booleanValue: boolean = brandedBoolean;
-    const brandedBigInt = undefined as unknown as Branded<bigint, "TestBigInt">;
-    const bigIntValue: bigint = brandedBigInt;
-    const brandedSymbol = undefined as unknown as Branded<symbol, "TestSymbol">;
-    const symbolValue: symbol = brandedSymbol;
-    const validParams: BaseParams = [{ nested: ["value"] }];
-    // @ts-expect-error — BaseParams must be an array
-    const invalidParams: BaseParams = "value";
-    void validParams;
-    void invalidParams;
-    void stringValue;
-    void numberValue;
-    void booleanValue;
-    void bigIntValue;
-    void symbolValue;
-  }
-
-  const topic = expectOk(engine.createTopic("numbers", []));
-
-  expect(topic).toEqual({
-    name: "numbers",
-    params: [],
-  });
-
-  const listener: Listener<
-    ListenerEvent<Topic<"numbers", []>, number>,
-    ListenerProperties
-  > = Object.assign(() => {}, { marker: "numbers" });
-  const listenerId = expectOk(engine.subscribe(topic, listener));
-  const [subscription] = [...engine.subscriptions(topic)];
-  expect(subscription?.listener).toBe(listener);
-  expect(subscription?.listener.marker).toBe("numbers");
-  expect(Object.getOwnPropertyNames(SyncEngine.prototype).sort()).toEqual([
-    "constructor",
-    "createTopic",
-    "mutate",
-    "publish",
-    "query",
-    "subscribe",
-    "subscriptions",
-    "sync",
-    "unsubscribe",
-  ]);
-  expect(listenerId).toBeDefined();
-  expectOk(engine.unsubscribe(topic, listener));
-  expectOk(engine.unsubscribe(topic, listener));
-});
-
-test("typed topic params, listener values, mutations, and sync", async () => {
-  const queries = {
-    numbers: {
-      tables: toTables(["numbers"]),
-      run: () => [1, 2, 3],
-    } satisfies Query<[], number[]>,
-  };
-  const mutations = {
-    noop: {
-      tables: toTables(["numbers"]),
-      run: () => ({ ok: true }),
-    } satisfies Mutation<[], { ok: boolean }>,
-  };
-  const engine: SyncEngineInterface<string, typeof queries, typeof mutations> = new SyncEngine<
-    string,
-    typeof queries,
-    typeof mutations
-  >({
-    queries,
-    mutations,
-    createId: () => crypto.randomUUID(),
-  });
-  const topic: Topic<"numbers", []> = expectOk(engine.createTopic("numbers", []));
-  const events: Array<{ topic: Topic<"numbers", []>; value: number[] }> = [];
-
-  const listener: Listener<ListenerEvent<Topic<"numbers", []>, number[]>> = ({
-    topic: publishedTopic,
-    value,
-  }) => {
-    events.push({ topic: publishedTopic, value });
-  };
-  expectOk(engine.subscribe(topic, listener));
-  expectOk(engine.sync("noop", []));
-  expect(events).toEqual([{ topic, value: [1, 2, 3] }]);
-
-  if (false as boolean) {
-    // @ts-expect-error — unknown topic names are rejected
-    void engine.createTopic("missing", []);
-    // @ts-expect-error — createTopic params must be an empty tuple
-    void engine.createTopic("numbers", [1]);
-    // @ts-expect-error — subscribe callback must receive a listener event
-    void engine.subscribe(topic, (value: number) => value.toFixed());
-    // @ts-expect-error — sync expects no params
-    engine.sync("noop", [1]);
-    const name = topic.name;
-    // @ts-expect-error — Topic properties are readonly
-    topic.name = name;
-    const params = topic.params;
-    // @ts-expect-error — Topic properties are readonly
-    topic.params = params;
-    const event: ListenerEvent = { topic, value: [] };
-    // @ts-expect-error — ListenerEvent properties are readonly
-    event.topic = topic;
-    // @ts-expect-error — ListenerEvent properties are readonly
-    event.value = [];
-  }
-});
-
-test("delivers each listener only events it has not already received", () => {
-  let rows = ["a"];
-  const queries = {
-    rows: {
-      tables: toTables(["rows"]),
-      run: () => [...rows],
-    } satisfies Query<[], string[]>,
-  };
-  const mutations = {
-    set: {
-      tables: toTables(["rows"]),
-      run: (next: string[]) => {
-        rows = next;
+describe("SyncEngine types and inference", () => {
+  test("infers queries, mutations, params, and results with zero manual generics", () => {
+    let count = 1;
+    const engine = new SyncEngine({
+      queries: {
+        count: {
+          tables: ["counts"],
+          run: () => count,
+        },
+        addOffset: {
+          tables: new Set(["counts"]),
+          run: (offset: number) => count + offset,
+        },
       },
-    } satisfies Mutation<[string[]], void>,
-  };
-  const engine = new SyncEngine<string, typeof queries, typeof mutations>({ queries, mutations });
-  const topic = expectOk(engine.createTopic("rows", []));
-  const first: string[][] = [];
-  const late: string[][] = [];
-
-  expectOk(engine.subscribe(topic, ({ value }) => first.push(value), "first"));
-  expectOk(engine.sync("set", [["a"]]));
-  expect(first).toEqual([["a"]]);
-
-  expectOk(engine.sync("set", [["b"]]));
-  const lateListener = ({ value }: ListenerEvent<Topic<"rows", []>, string[]>) => late.push(value);
-  expectOk(engine.subscribe(topic, lateListener, "late"));
-  expectOk(engine.sync("set", [["b"]]));
-  expectOk(engine.sync("set", [["a"]]));
-  expect(first).toEqual([["a"], ["b"], ["a"]]);
-  expect(late).toEqual([["b"], ["a"]]);
-
-  expectOk(engine.subscribe(topic, lateListener, "late"));
-  expect(late).toEqual([["b"], ["a"], ["a"]]);
-});
-test("typed createTopic params and listener handle", async () => {
-  const queries = {
-    numbers: {
-      tables: toTables(["numbers"]),
-      run: (value: number) => value,
-    } satisfies Query<[number], number>,
-  };
-  const mutations = {
-    noop: {
-      tables: toTables([]),
-      run: () => ({}),
-    } satisfies Mutation<[], Record<string, never>>,
-  };
-  const engine = new SyncEngine({ queries, mutations, createId: () => crypto.randomUUID() });
-  const topic = expectOk(engine.createTopic("numbers", [42]));
-  const listener: Listener = () => {};
-
-  if (false as boolean) {
-    // @ts-expect-error — unknown query name
-    void engine.createTopic("missing", [42]);
-    // @ts-expect-error — query param must be a number
-    void engine.createTopic("numbers", ["42"]);
-    // @ts-expect-error — subscribe callback belongs in the second position
-    void engine.subscribe(topic, [42]);
-  }
-
-  expectOk(engine.subscribe(topic, listener));
-  expectOk(engine.unsubscribe(topic, listener));
-});
-
-test("uses structural topic equality for listener registration", () => {
-  let offset = 0;
-  const queries = {
-    numbers: {
-      tables: toTables(["numbers"]),
-      run: (filter: { page: { current: number; total: number }; search: string }) =>
-        filter.page.current + filter.page.total + offset,
-    } satisfies Query<[{ page: { current: number; total: number }; search: string }], number>,
-  };
-  const mutations = {
-    noop: {
-      tables: toTables(["numbers"]),
-      run: () => {
-        offset++;
-        return {};
+      mutations: {
+        set: {
+          tables: ["counts"],
+          run: (next: number) => {
+            count = next;
+            return { previous: 1, next };
+          },
+        },
+        noop: {
+          tables: [],
+          run: () => "ok",
+        },
       },
-    } satisfies Mutation<[], Record<string, never>>,
-  };
-  const engine = new SyncEngine({ queries, mutations, createId: () => crypto.randomUUID() });
-  const firstTopic = expectOk(
-    engine.createTopic("numbers", [{ page: { current: 1, total: 2 }, search: "one" }]),
-  );
-  const equivalentTopic = expectOk(
-    engine.createTopic("numbers", [{ search: "one", page: { total: 2, current: 1 } }]),
-  );
-  const distinctTopic = expectOk(
-    engine.createTopic("numbers", [{ page: { current: 2, total: 2 }, search: "one" }]),
-  );
-  const firstEvents: number[] = [];
-  const secondEvents: number[] = [];
-  const firstListener: Listener = ({ value }) => firstEvents.push(value);
-  const secondListener: Listener = ({ value }) => secondEvents.push(value);
+    });
 
-  const firstId = expectOk(engine.subscribe(firstTopic, firstListener));
-  const secondId = expectOk(engine.subscribe(equivalentTopic, secondListener));
-  expect(secondId).not.toBe(firstId);
-  expect([...engine.subscriptions(equivalentTopic)].map(({ id }) => id)).toEqual([
-    firstId,
-    secondId,
-  ]);
-  expect([...engine.subscriptions(distinctTopic)]).toEqual([]);
+    const seen: number[] = [];
+    const unsub = engine.subscribe({ name: "addOffset", params: [10] }, ({ value }) => {
+      seen.push(value);
+    });
+    const result = engine.sync("set", [5]);
+    expect(result).toEqual({ previous: 1, next: 5 });
+    expect(seen).toEqual([11, 15]);
+    expect(engine.sync("noop", [])).toBe("ok");
+    unsub();
 
-  engine.sync("noop", []);
-  expect(firstEvents).toEqual([3, 4]);
-  expect(secondEvents).toEqual([3, 4]);
-
-  engine.unsubscribe(distinctTopic, firstListener);
-  expect([...engine.subscriptions(firstTopic)]).toHaveLength(2);
-  engine.unsubscribe(equivalentTopic, firstListener);
-  expect([...engine.subscriptions(firstTopic)].map(({ id }) => id)).toEqual([secondId]);
-  engine.sync("noop", []);
-  expect(firstEvents).toEqual([3, 4]);
-  expect(secondEvents).toEqual([3, 4, 5]);
-
-  engine.unsubscribe(firstTopic, secondListener);
-  expect([...engine.subscriptions()]).toEqual([]);
-});
-
-test("supports explicit IDs and every unsubscribe form", () => {
-  let n = 0;
-  const queries = {
-    value: { tables: toTables(["value"]), run: () => n } satisfies Query<[], number>,
-  };
-  const engine = new SyncEngine({
-    queries,
-    mutations: { noop: { tables: toTables(["value"]), run: () => void n++ } },
-  });
-  const topic = expectOk(engine.createTopic("value", []));
-  const isolatedTopic = expectOk(engine.createTopic("value", []));
-  const first: number[] = [];
-  const second: number[] = [];
-  const firstListener: Listener = ({ value }) => first.push(value);
-  const secondListener: Listener = ({ value }) => second.push(value);
-
-  expect(engine.subscribe(topic, firstListener, "first")).toBe("first");
-  expect(engine.subscribe(topic, secondListener, "second")).toBe("second");
-  engine.unsubscribe(topic, firstListener);
-  engine.sync("noop", []);
-  expect(engine.subscribe(topic, firstListener, "first")).toBe("first");
-  engine.sync("noop", []);
-  engine.unsubscribe("first");
-  engine.sync("noop", []);
-  engine.unsubscribe(topic, "second");
-  expect(engine.subscribe(isolatedTopic, () => {}, "isolated")).toBe("isolated");
-  engine.unsubscribe("isolated");
-  engine.sync("noop", []);
-  expect(first).toEqual([0, 1, 2]);
-  expect(second).toEqual([0, 1, 2, 3]);
-});
-
-test("preserves an explicit listener when replacement query fails", () => {
-  let shouldFail = false;
-  let n = 0;
-  const originalEvents: number[] = [];
-  const replacementEvents: number[] = [];
-  type ListenerProperties = { source: string };
-  const queries = {
-    value: {
-      tables: toTables(["value"]),
-      run: () => {
-        if (shouldFail) throw new Error("query failed");
-        return n;
+    const readOnly = new SyncEngine({
+      queries: {
+        value: { tables: ["v"], run: () => 42 },
       },
-    },
-  };
-  const mutations = { touch: { tables: toTables(["value"]), run: () => void n++ } };
-  const engine = new SyncEngine<string, typeof queries, typeof mutations, ListenerProperties>({
-    queries,
-    mutations,
+    });
+    const values: number[] = [];
+    using _sub = readOnly.subscribe({ name: "value", params: [] }, ({ value }) => {
+      values.push(value);
+    });
+    expect(values).toEqual([42]);
+
+    if (false as boolean) {
+      // @ts-expect-error — unknown query name
+      engine.subscribe({ name: "missing", params: [] }, () => {});
+      // @ts-expect-error — query param type mismatch
+      engine.subscribe({ name: "addOffset", params: ["10"] }, () => {});
+      // @ts-expect-error — listener receives ListenerEvent, not raw value
+      engine.subscribe({ name: "count", params: [] }, (value: number) => value.toFixed());
+      // @ts-expect-error — unknown mutation name
+      engine.sync("missing", []);
+      // @ts-expect-error — mutation param mismatch
+      engine.sync("set", ["5"]);
+      // @ts-expect-error — mutations omitted on read-only engine
+      readOnly.sync("anything", []);
+      const topic: Topic<"count", []> = { name: "count", params: [] };
+      // @ts-expect-error — Topic properties are readonly
+      topic.name = "count";
+      // @ts-expect-error — Topic properties are readonly
+      topic.params = [];
+      const event: ListenerEvent<Topic<"count", []>, number> = { topic, value: 1 };
+      // @ts-expect-error — ListenerEvent properties are readonly
+      event.value = 2;
+    }
   });
-  const topic = expectOk(engine.createTopic("value", []));
-  const original = Object.assign(() => originalEvents.push(1), { source: "original" });
-  const replacement = Object.assign(() => replacementEvents.push(1), { source: "replacement" });
-
-  expect(engine.subscribe(topic, original, "same")).toBe("same");
-  shouldFail = true;
-  const replacementResult = engine.subscribe(topic, replacement, "same");
-  expect(replacementResult).toBeInstanceOf(QueryExecutionError);
-  expect((replacementResult as Error).message).toBe("Query execution failed");
-  const [subscription] = [...engine.subscriptions(topic)];
-  expect(subscription?.listener).toBe(original);
-  expect(subscription?.listener.source).toBe("original");
-
-  shouldFail = false;
-  expect(engine.sync("touch", [])).toBeUndefined();
-  expect(originalEvents).toEqual([1, 1]);
-  expect(replacementEvents).toEqual([]);
 });
 
-test("enumerates active subscriptions", () => {
-  const engine = new SyncEngine({
-    queries: { value: { tables: toTables(["value"]), run: () => 1 } },
-    mutations: {},
-  });
-  const topic = expectOk(engine.createTopic("value", []));
-  const firstListener: Listener = () => undefined;
-  const secondListener: Listener = () => undefined;
-  expect(engine.subscribe(topic, firstListener, "first")).toBe("first");
-  expect(engine.subscribe(topic, secondListener, "second")).toBe("second");
+describe("construction snapshotting and own-property lookup", () => {
+  test("snapshots queries, mutations, and tables iterables at construction", () => {
+    const queryTables = ["items"];
+    const mutationTables = ["items"];
+    let value = 1;
+    const queries: Record<string, Query<[], number>> = {
+      items: {
+        tables: queryTables,
+        run: () => value,
+      },
+    };
+    const mutations: Record<string, Mutation<[number], void>> = {
+      set: {
+        tables: mutationTables,
+        run: (next: number) => {
+          value = next;
+        },
+      },
+    };
 
-  expect([...engine.subscriptions()]).toEqual([
-    { id: "first", topic, listener: firstListener },
-    { id: "second", topic, listener: secondListener },
-  ]);
-  engine.unsubscribe("first");
-  expect([...engine.subscriptions()]).toEqual([{ id: "second", topic, listener: secondListener }]);
+    const engine = new SyncEngine({ queries, mutations });
+    queryTables.length = 0;
+    mutationTables.length = 0;
+    delete queries.items;
+    delete mutations.set;
+
+    const seen: number[] = [];
+    using _sub = engine.subscribe({ name: "items", params: [] }, ({ value: v }) => seen.push(v));
+    engine.sync("set", [2]);
+    expect(seen).toEqual([1, 2]);
+  });
+
+  test("rejects prototype keys as unknown queries and mutations", () => {
+    const engine = new SyncEngine({
+      queries: { ok: { tables: [], run: () => 1 } },
+      mutations: { noop: { tables: [], run: () => {} } },
+    });
+
+    expect(() =>
+      engine.subscribe({ name: "toString" as never, params: [] as never }, () => {}),
+    ).toThrow(UnknownQueryError);
+    expect(() =>
+      engine.subscribe({ name: "__proto__" as never, params: [] as never }, () => {}),
+    ).toThrow(UnknownQueryError);
+    expect(() => engine.sync("toString" as never, [] as never)).toThrow(UnknownMutationError);
+    expect(() => engine.sync("__proto__" as never, [] as never)).toThrow(UnknownMutationError);
+  });
 });
 
-test("passes subscription arguments to numeric ID factories", () => {
-  const received: unknown[][] = [];
-  const engine = new SyncEngine<number, { value: Query<[], number> }, {}, { marker: string }>({
-    queries: { value: { tables: toTables([]), run: () => 1 } },
-    mutations: {},
-    createId: (topic, listener) => {
-      expect(listener.marker).toBe("value");
-      received.push([topic, listener]);
-      return 7;
-    },
+describe("structural topic equality and topicKey", () => {
+  test("produces equal keys regardless of plain object key order", () => {
+    const a = topicKey({
+      name: "search",
+      params: [{ page: { current: 1, total: 2 }, search: "one" }],
+    });
+    const b = topicKey({
+      name: "search",
+      params: [{ search: "one", page: { total: 2, current: 1 } }],
+    });
+    const c = topicKey({
+      name: "search",
+      params: [{ page: { current: 2, total: 2 }, search: "one" }],
+    });
+
+    expect(a).toBe(b);
+    expect(a).not.toBe(c);
   });
-  const topic = expectOk(engine.createTopic("value", []));
-  const listener = Object.assign(() => undefined, { marker: "value" });
-  expect(engine.subscribe(topic, listener)).toBe(7);
-  expect(received).toEqual([[topic, listener]]);
+
+  test("distinguishes null vs undefined, absent keys vs explicit undefined, and types", () => {
+    expect(topicKey({ name: "q", params: [null] })).not.toBe(
+      topicKey({ name: "q", params: [undefined] }),
+    );
+    expect(topicKey({ name: "q", params: [{ a: undefined }] })).not.toBe(
+      topicKey({ name: "q", params: [{}] }),
+    );
+    expect(topicKey({ name: "q", params: [1] })).not.toBe(topicKey({ name: "q", params: [1n] }));
+    expect(topicKey({ name: "q", params: [1] })).not.toBe(topicKey({ name: "q", params: ["1"] }));
+    expect(topicKey({ name: "q", params: [true] })).not.toBe(
+      topicKey({ name: "q", params: ["true"] }),
+    );
+    expect(topicKey({ name: "a:1", params: ["b"] })).not.toBe(
+      topicKey({ name: "a", params: ["1:b"] }),
+    );
+  });
+
+  test("supports bigint, Date, Uint8Array slices, NaN, -0, Infinity, Map, and Set", () => {
+    expect(topicKey({ name: "q", params: [42n] })).toBe(topicKey({ name: "q", params: [42n] }));
+    expect(topicKey({ name: "q", params: [new Date(1000)] })).toBe(
+      topicKey({ name: "q", params: [new Date(1000)] }),
+    );
+    expect(topicKey({ name: "q", params: [new Date(Number.NaN)] })).toBe(
+      topicKey({ name: "q", params: [new Date(Number.NaN)] }),
+    );
+    expect(topicKey({ name: "q", params: [new Date(1000)] })).not.toBe(
+      topicKey({ name: "q", params: [new Date(2000)] }),
+    );
+
+    const backing = new Uint8Array([99, 1, 2, 3, 88]);
+    const slice = backing.subarray(1, 4);
+    expect(topicKey({ name: "q", params: [slice] })).toBe(
+      topicKey({ name: "q", params: [new Uint8Array([1, 2, 3])] }),
+    );
+    expect(topicKey({ name: "q", params: [slice] })).not.toBe(
+      topicKey({ name: "q", params: [new Uint8Array([99, 1, 2, 3, 88])] }),
+    );
+
+    expect(topicKey({ name: "q", params: [Number.NaN] })).toBe(
+      topicKey({ name: "q", params: [Number.NaN] }),
+    );
+    expect(topicKey({ name: "q", params: [-0] })).toBe(topicKey({ name: "q", params: [0] }));
+    expect(topicKey({ name: "q", params: [Number.POSITIVE_INFINITY] })).not.toBe(
+      topicKey({ name: "q", params: [Number.NEGATIVE_INFINITY] }),
+    );
+
+    expect(topicKey({ name: "q", params: [new Set([2, 1])] })).toBe(
+      topicKey({ name: "q", params: [new Set([1, 2])] }),
+    );
+    expect(
+      topicKey({
+        name: "q",
+        params: [
+          new Map([
+            ["b", 2],
+            ["a", 1],
+          ]),
+        ],
+      }),
+    ).toBe(
+      topicKey({
+        name: "q",
+        params: [
+          new Map([
+            ["a", 1],
+            ["b", 2],
+          ]),
+        ],
+      }),
+    );
+
+    const shared = { x: 1 };
+    expect(topicKey({ name: "q", params: [shared, shared] })).toBe(
+      topicKey({ name: "q", params: [{ x: 1 }, { x: 1 }] }),
+    );
+  });
+
+  test("throws TypeError on circular references, functions, and symbols", () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+
+    expect(() => topicKey({ name: "q", params: [cyclic] })).toThrow(TypeError);
+    expect(() => topicKey({ name: "q", params: [() => {}] })).toThrow(TypeError);
+    expect(() => topicKey({ name: "q", params: [Symbol("x")] })).toThrow(TypeError);
+  });
+});
+
+describe("param mutation safety", () => {
+  test("clones nested objects, arrays, Dates, and Uint8Arrays on subscribe and delivery", () => {
+    let version = 0;
+    const receivedParams: Array<{
+      nested: { tag: string };
+      list: number[];
+      at: number;
+      bytes: number[];
+    }> = [];
+    const engine = new SyncEngine({
+      queries: {
+        inspect: {
+          tables: ["t"],
+          run: (input: {
+            nested: { tag: string };
+            list: number[];
+            at: Date;
+            bytes: Uint8Array;
+          }) => {
+            receivedParams.push({
+              nested: { tag: input.nested.tag },
+              list: [...input.list],
+              at: input.at.getTime(),
+              bytes: [...input.bytes],
+            });
+            return version;
+          },
+        },
+      },
+      mutations: {
+        bump: {
+          tables: ["t"],
+          run: () => {
+            version += 1;
+          },
+        },
+      },
+    });
+
+    const backing = new Uint8Array([9, 1, 2, 8]);
+    const input = {
+      nested: { tag: "orig" },
+      list: [1, 2],
+      at: new Date(1000),
+      bytes: backing.subarray(1, 3),
+    };
+    const eventTags: string[] = [];
+    using _sub = engine.subscribe({ name: "inspect", params: [input] }, (event) => {
+      eventTags.push(event.topic.params[0].nested.tag);
+      event.topic.params[0].nested.tag = "mutated-by-listener";
+    });
+
+    input.nested.tag = "mutated-by-caller";
+    input.list.push(3);
+    input.at.setTime(9999);
+    input.bytes[0] = 77;
+
+    engine.sync("bump", []);
+
+    expect(receivedParams).toEqual([
+      { nested: { tag: "orig" }, list: [1, 2], at: 1000, bytes: [1, 2] },
+      { nested: { tag: "orig" }, list: [1, 2], at: 1000, bytes: [1, 2] },
+    ]);
+    expect(eventTags).toEqual(["orig", "orig"]);
+  });
+});
+
+describe("deduplication, coalescing, and table indexing", () => {
+  test("delivers initial snapshot, skips unchanged updates, and deduplicates per subscription", () => {
+    let rows = ["a"];
+    let other = ["x"];
+    const engine = new SyncEngine({
+      queries: {
+        rows: { tables: ["rows"], run: () => [...rows] },
+        other: { tables: ["other"], run: () => [...other] },
+      },
+      mutations: {
+        setRows: {
+          tables: ["rows"],
+          run: (next: string[]) => {
+            rows = next;
+          },
+        },
+        setOther: {
+          tables: ["other"],
+          run: (next: string[]) => {
+            other = next;
+          },
+        },
+      },
+    });
+
+    const first: string[][] = [];
+    const shared: string[] = [];
+    const sharedListener = ({ topic, value }: ListenerEvent<Topic, string[]>) => {
+      shared.push(`${topic.name}:${value.join(",")}`);
+    };
+
+    using _unsubFirst = engine.subscribe({ name: "rows", params: [] }, ({ value }) => {
+      first.push(value);
+    });
+    engine.sync("setRows", [["a"]]);
+    expect(first).toEqual([["a"]]);
+
+    using _unsubSharedRows = engine.subscribe({ name: "rows", params: [] }, sharedListener);
+    using _unsubSharedOther = engine.subscribe({ name: "other", params: [] }, sharedListener);
+    expect(shared).toEqual(["rows:a", "other:x"]);
+
+    // Updating `rows` to same value does not re-send to sharedListener even after `other` delivered.
+    engine.sync("setRows", [["a"]]);
+    engine.sync("setOther", [["x"]]);
+    expect(shared).toEqual(["rows:a", "other:x"]);
+
+    engine.sync("setRows", [["b"]]);
+    engine.sync("setOther", [["x"]]);
+    expect(first).toEqual([["a"], ["b"]]);
+    expect(shared).toEqual(["rows:a", "other:x", "rows:b"]);
+  });
+
+  test("handles cyclic query results without crashing deduplication", () => {
+    let version = 1;
+    const engine = new SyncEngine({
+      queries: {
+        cyclic: {
+          tables: ["c"],
+          run: () => {
+            const node: { version: number; self?: unknown } = { version };
+            node.self = node;
+            return node;
+          },
+        },
+      },
+      mutations: {
+        set: {
+          tables: ["c"],
+          run: (next: number) => {
+            version = next;
+          },
+        },
+      },
+    });
+
+    const versions: number[] = [];
+    using _sub = engine.subscribe({ name: "cyclic", params: [] }, ({ value }) => {
+      versions.push(value.version);
+    });
+    engine.sync("set", [1]);
+    engine.sync("set", [2]);
+    expect(versions).toEqual([1, 2]);
+  });
+
+  test("coalesces equivalent topics to one query run per sync and skips unrelated tables", () => {
+    let offset = 0;
+    let queryRuns = 0;
+    let otherRuns = 0;
+    const engine = new SyncEngine({
+      queries: {
+        numbers: {
+          tables: ["numbers"],
+          run: (filter: { a: number; b: number }) => {
+            queryRuns += 1;
+            return filter.a + filter.b + offset;
+          },
+        },
+        other: {
+          tables: ["other"],
+          run: () => {
+            otherRuns += 1;
+            return 0;
+          },
+        },
+      },
+      mutations: {
+        bump: {
+          tables: ["numbers"],
+          run: () => {
+            offset += 1;
+          },
+        },
+      },
+    });
+
+    const first: number[] = [];
+    const second: number[] = [];
+    const unsub1 = engine.subscribe({ name: "numbers", params: [{ a: 1, b: 2 }] }, ({ value }) => {
+      first.push(value);
+    });
+    const unsub2 = engine.subscribe({ name: "numbers", params: [{ b: 2, a: 1 }] }, ({ value }) => {
+      second.push(value);
+    });
+    const unsubOther = engine.subscribe({ name: "other", params: [] }, () => {});
+
+    expect(queryRuns).toBe(2); // initial snapshot per subscribe
+    expect(otherRuns).toBe(1);
+
+    engine.sync("bump", []);
+    expect(queryRuns).toBe(3); // single shared evaluation for both equivalent topics
+    expect(otherRuns).toBe(1);
+    expect(first).toEqual([3, 4]);
+    expect(second).toEqual([3, 4]);
+
+    unsub1();
+    unsub1(); // idempotent
+    engine.sync("bump", []);
+    expect(queryRuns).toBe(4);
+    expect(first).toEqual([3, 4]);
+    expect(second).toEqual([3, 4, 5]);
+
+    unsub2();
+    engine.sync("bump", []);
+    expect(queryRuns).toBe(4); // evicted topic does not execute
+    unsubOther();
+  });
+});
+
+describe("execution ordering, lifecycle, and error seam", () => {
+  test("runs mutation, query, and listener synchronously without awaiting async listeners", async () => {
+    const order: string[] = [];
+    let version = 0;
+    let asyncDone = false;
+    const engine = new SyncEngine({
+      queries: {
+        version: {
+          tables: ["v"],
+          run: () => {
+            order.push("query");
+            return version;
+          },
+        },
+      },
+      mutations: {
+        inc: {
+          tables: ["v"],
+          run: () => {
+            order.push("mutation");
+            version += 1;
+          },
+        },
+      },
+    });
+
+    using _syncSub = engine.subscribe({ name: "version", params: [] }, () => {
+      order.push("listener");
+    });
+    using _asyncSub = engine.subscribe({ name: "version", params: [] }, async () => {
+      await Promise.resolve();
+      asyncDone = true;
+    });
+    asyncDone = false;
+
+    engine.sync("inc", []);
+    expect(order).toEqual(["query", "listener", "query", "mutation", "query", "listener"]);
+    expect(asyncDone).toBe(false);
+
+    await Promise.resolve();
+    expect(asyncDone).toBe(true);
+  });
+
+  test("honors sibling unsubscription during delivery", () => {
+    let n = 0;
+    const engine = new SyncEngine({
+      queries: { value: { tables: ["v"], run: () => n } },
+      mutations: {
+        inc: {
+          tables: ["v"],
+          run: () => {
+            n += 1;
+          },
+        },
+      },
+    });
+
+    const secondEvents: number[] = [];
+    let unsubSecond = () => {};
+    using _first = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) unsubSecond();
+    });
+    unsubSecond = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      secondEvents.push(value);
+    });
+
+    engine.sync("inc", []);
+    expect(secondEvents).toEqual([0]);
+  });
+
+  test("throws QueryExecutionError and MutationExecutionError for thrown, returned Error, and thenable", () => {
+    const returnedQueryErr = new Error("query returned");
+    const returnedMutationErr = new Error("mutation returned");
+    const thrownQueryErr = new Error("query threw");
+    const thrownMutationErr = new Error("mutation threw");
+    let queryRuns = 0;
+    const engine = new SyncEngine({
+      queries: {
+        ok: {
+          tables: ["t"],
+          run: () => {
+            queryRuns += 1;
+            return queryRuns;
+          },
+        },
+        returnsError: { tables: ["t"], run: () => returnedQueryErr },
+        throwsError: {
+          tables: ["t"],
+          run: () => {
+            throw thrownQueryErr;
+          },
+        },
+        asyncQuery: { tables: ["t"], run: async () => 1 },
+      },
+      mutations: {
+        returnsError: { tables: ["t"], run: () => returnedMutationErr },
+        throwsError: {
+          tables: ["t"],
+          run: () => {
+            throw thrownMutationErr;
+          },
+        },
+        asyncMutation: { tables: ["t"], run: async () => 1 },
+      },
+    });
+
+    const seen: number[] = [];
+    using _ok = engine.subscribe({ name: "ok", params: [] }, ({ value }) => seen.push(value));
+    expect(queryRuns).toBe(1);
+
+    for (const [name, expectedCause] of [
+      ["returnsError", returnedQueryErr],
+      ["throwsError", thrownQueryErr],
+    ] as const) {
+      try {
+        engine.subscribe({ name, params: [] }, () => {});
+        expect.unreachable(`expected QueryExecutionError for ${name}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(QueryExecutionError);
+        expect((error as QueryExecutionError).query).toBe(name);
+        expect((error as Error).cause).toBe(expectedCause);
+      }
+    }
+
+    try {
+      engine.subscribe({ name: "asyncQuery", params: [] }, () => {});
+      expect.unreachable("expected QueryExecutionError for asyncQuery");
+    } catch (error) {
+      expect(error).toBeInstanceOf(QueryExecutionError);
+      expect((error as Error).cause).toBeInstanceOf(TypeError);
+    }
+
+    for (const [name, expectedCause] of [
+      ["returnsError", returnedMutationErr],
+      ["throwsError", thrownMutationErr],
+    ] as const) {
+      try {
+        engine.sync(name, []);
+        expect.unreachable(`expected MutationExecutionError for ${name}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(MutationExecutionError);
+        expect((error as MutationExecutionError).mutation).toBe(name);
+        expect((error as Error).cause).toBe(expectedCause);
+      }
+    }
+
+    try {
+      void engine.sync("asyncMutation", []);
+      expect.unreachable("expected MutationExecutionError for asyncMutation");
+    } catch (error) {
+      expect(error).toBeInstanceOf(MutationExecutionError);
+      expect((error as Error).cause).toBeInstanceOf(TypeError);
+    }
+
+    // No mutation failure triggered any query evaluation or listener delivery.
+    expect(queryRuns).toBe(1);
+    expect(seen).toEqual([1]);
+  });
+
+  test("keeps query phase atomic when a topic fails during sync", () => {
+    let failSecond = false;
+    let value = 0;
+    const engine = new SyncEngine({
+      queries: {
+        first: { tables: ["t"], run: () => value },
+        second: {
+          tables: ["t"],
+          run: () => {
+            if (failSecond) throw new Error("boom");
+            return value;
+          },
+        },
+      },
+      mutations: {
+        inc: {
+          tables: ["t"],
+          run: () => {
+            value += 1;
+          },
+        },
+      },
+    });
+
+    const firstEvents: number[] = [];
+    using _a = engine.subscribe({ name: "first", params: [] }, ({ value: v }) =>
+      firstEvents.push(v),
+    );
+    using _b = engine.subscribe({ name: "second", params: [] }, () => {});
+
+    failSecond = true;
+    expect(() => engine.sync("inc", [])).toThrow(QueryExecutionError);
+    expect(firstEvents).toEqual([0]);
+  });
+
+  test("rolls back failed initial listener and isolates sibling listener throws during sync", () => {
+    let n = 0;
+    let queryRuns = 0;
+    let throwCount = 0;
+    const engine = new SyncEngine({
+      queries: {
+        value: {
+          tables: ["v"],
+          run: () => {
+            queryRuns += 1;
+            return n;
+          },
+        },
+      },
+      mutations: {
+        inc: {
+          tables: ["v"],
+          run: () => {
+            n += 1;
+          },
+        },
+      },
+    });
+
+    const initialError = new Error("initial fail");
+    expect(() =>
+      engine.subscribe({ name: "value", params: [] }, () => {
+        throw initialError;
+      }),
+    ).toThrow(initialError);
+
+    const runsAfterRollback = queryRuns;
+    engine.sync("inc", []);
+    expect(queryRuns).toBe(runsAfterRollback);
+
+    const delivered: number[] = [];
+    const singleErr = new Error("single fail");
+    const secondErr = new Error("second fail");
+    using _bad1 = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value > 1 && throwCount >= 1) throw singleErr;
+    });
+    using _bad2 = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value > 1 && throwCount >= 2) throw secondErr;
+    });
+    using _good = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      delivered.push(value);
+    });
+
+    throwCount = 1;
+    expect(() => engine.sync("inc", [])).toThrow(singleErr);
+    expect(delivered).toEqual([1, 2]);
+
+    throwCount = 2;
+    try {
+      engine.sync("inc", []);
+      expect.unreachable("expected AggregateError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toEqual([singleErr, secondErr]);
+    }
+    expect(delivered).toEqual([1, 2, 3]);
+  });
+
+  test("drains re-entrant sync calls in monotonic order", () => {
+    let n = 0;
+    const engine = new SyncEngine({
+      queries: { value: { tables: ["v"], run: () => n } },
+      mutations: {
+        set: {
+          tables: ["v"],
+          run: (next: number) => {
+            n = next;
+          },
+        },
+      },
+    });
+
+    const observerA: number[] = [];
+    const observerB: number[] = [];
+    using _a = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      observerA.push(value);
+      if (value === 1) engine.sync("set", [2]);
+    });
+    using _b = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      observerB.push(value);
+    });
+
+    engine.sync("set", [1]);
+    expect(observerA).toEqual([0, 1, 2]);
+    expect(observerB).toEqual([0, 1, 2]);
+  });
 });
