@@ -1,4 +1,4 @@
-import type { Topic } from "./types.ts";
+import type { BaseParams, Topic } from "./types.ts";
 
 type WalkMode = "strict" | "lenient";
 type Writer = (token: string) => void;
@@ -243,7 +243,13 @@ function cloneRecursive<T>(value: T, seen: WeakMap<object, unknown>): T {
   const copy: Record<string, unknown> = {};
   seen.set(value, copy);
   for (const key of Object.keys(value)) {
-    copy[key] = cloneRecursive((value as Record<string, unknown>)[key], seen);
+    // Define an own property, so a key such as "__proto__" stays data, as topicKey reads it.
+    Object.defineProperty(copy, key, {
+      value: cloneRecursive((value as Record<string, unknown>)[key], seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return copy as T;
 }
@@ -252,11 +258,18 @@ export function cloneValue<T>(value: T): T {
   return cloneRecursive(value, new WeakMap());
 }
 
-export function cloneTopic<T extends Topic>(topic: T): T {
+/**
+ * Returns a deep copy of `topic` with only `name` and `params`. It reads each value of the
+ * input once, so a Proxy or getter cannot give the copy and a later `topicKey` call different
+ * values. Typed-array views copy only their own bytes.
+ */
+export function cloneTopic<Name extends string, Params extends BaseParams>(
+  topic: Topic<Name, Params>,
+): Topic<Name, Params> {
   return {
     name: topic.name,
     params: cloneValue(topic.params),
-  } as T;
+  };
 }
 
 export function fingerprint(value: unknown): string {

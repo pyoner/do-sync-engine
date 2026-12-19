@@ -68,6 +68,15 @@ export type SyncEngineOptions<
   readonly mutations?: Mutations;
 };
 
+/**
+ * Callbacks a transport reports to its client store.
+ *
+ * - A transport can call a handler inline, also before `connect()` returns.
+ * - `onError` is a report that the transport cannot correlate with one operation.
+ *   It is not an acknowledgement and does not identify a Topic or key.
+ * - `onClose` is terminal. A transport calls it at most once per connection and
+ *   calls no handler after it.
+ */
 export type SyncTransportHandlers<Q extends QueryRecord = QueryRecord> = {
   readonly onOpen: () => void;
   readonly onEvent: (event: ListenerEvent<Topics<Q>, OpResult<Q[StringKey<Q>]>>) => void;
@@ -75,6 +84,11 @@ export type SyncTransportHandlers<Q extends QueryRecord = QueryRecord> = {
   readonly onClose: (error: Error) => void;
 };
 
+/**
+ * One transport session. If `subscribe`, `unsubscribe` or `sync` throws, the transport
+ * rejected the operation locally and sent nothing. After the session closes,
+ * operations send nothing and do not throw.
+ */
 export interface SyncConnection<
   Q extends QueryRecord = QueryRecord,
   M extends MutationRecord = MutationRecord,

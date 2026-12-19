@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { MutationRecord, QueryRecord, SyncEngine } from "@do-sync-engine/core";
-import { WebSocketHub, type WebSocketHubOptions } from "./hibernation";
+import { WebSocketHub, type WebSocketHubOptions } from "./hibernation.ts";
 
 export abstract class DurableObjectWebSocket<
   Env,

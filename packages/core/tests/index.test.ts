@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import {
+  cloneTopic,
   MutationExecutionError,
   QueryExecutionError,
   SyncEngine,
@@ -236,6 +237,37 @@ describe("structural topic equality and topicKey", () => {
     expect(() => topicKey({ name: "q", params: [cyclic] })).toThrow(TypeError);
     expect(() => topicKey({ name: "q", params: [() => {}] })).toThrow(TypeError);
     expect(() => topicKey({ name: "q", params: [Symbol("x")] })).toThrow(TypeError);
+  });
+});
+
+describe("cloneTopic", () => {
+  test("keeps an own __proto__ param key as data, so the copy keeps the same topicKey", () => {
+    const param = JSON.parse('{"__proto__": {"x": 1}, "y": 2}') as Record<string, unknown>;
+    const topic = { name: "t", params: [param] };
+    const copy = cloneTopic(topic);
+    const copied = copy.params[0] as Record<string, unknown>;
+
+    expect(Object.hasOwn(copied, "__proto__")).toBe(true);
+    expect(Object.getPrototypeOf(copied)).toBe(Object.prototype);
+    expect(topicKey(copy)).toBe(topicKey(topic));
+  });
+
+  test("copies plain Proxy params with one read and bounds typed-array views", () => {
+    let reads = 0;
+    const target = { page: 1 };
+    const proxy = new Proxy(target, {
+      get(object, key, receiver) {
+        if (key === "page") reads += 1;
+        return Reflect.get(object, key, receiver);
+      },
+    });
+    const view = new Uint8Array(1024).subarray(10, 14);
+    const copy = cloneTopic({ name: "t", params: [proxy, view] });
+
+    expect(reads).toBe(1);
+    expect(copy.params[0]).toEqual({ page: 1 });
+    expect((copy.params[1] as Uint8Array).buffer.byteLength).toBe(4);
+    expect(topicKey(copy)).toBe(topicKey({ name: "t", params: [{ page: 1 }, view] }));
   });
 });
 
@@ -738,5 +770,117 @@ describe("execution ordering, lifecycle, and error seam", () => {
     engine.sync("set", [1]);
     expect(observerA).toEqual([0, 1, 2]);
     expect(observerB).toEqual([0, 1, 2]);
+  });
+
+  function createSetEngine(failQueryAt?: number) {
+    let n = 0;
+    return new SyncEngine({
+      queries: {
+        value: { tables: ["v"], run: () => n },
+        guarded: {
+          tables: ["v"],
+          run: () => {
+            if (n === failQueryAt) throw new Error(`query failed at ${n}`);
+            return n;
+          },
+        },
+      },
+      mutations: {
+        set: {
+          tables: ["v"],
+          run: (next: number) => {
+            n = next;
+          },
+        },
+      },
+    });
+  }
+
+  test("drains re-entrant sync before reporting a listener failure", () => {
+    const engine = createSetEngine();
+    const listenerError = new Error("listener failed at 1");
+    const healthy: number[] = [];
+
+    using _writer = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) engine.sync("set", [2]);
+    });
+    using _thrower = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) throw listenerError;
+    });
+    using _healthy = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      healthy.push(value);
+    });
+
+    expect(() => engine.sync("set", [1])).toThrow(listenerError);
+    expect(healthy).toEqual([0, 1, 2]);
+
+    engine.sync("set", [3]);
+    expect(healthy).toEqual([0, 1, 2, 3]);
+  });
+
+  test("aggregates listener failures from all batches in delivery order", () => {
+    const engine = createSetEngine();
+    const first = new Error("first batch");
+    const second = new Error("second batch");
+
+    using _writer = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) engine.sync("set", [2]);
+    });
+    using _thrower = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) throw first;
+      if (value === 2) throw second;
+    });
+
+    try {
+      engine.sync("set", [1]);
+      expect.unreachable("expected AggregateError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toEqual([first, second]);
+    }
+  });
+
+  test("rethrows a follow-up query failure unchanged when no listener failed", () => {
+    const engine = createSetEngine(2);
+    const guarded: number[] = [];
+
+    using _writer = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) engine.sync("set", [2]);
+    });
+    using _guarded = engine.subscribe({ name: "guarded", params: [] }, ({ value }) => {
+      guarded.push(value);
+    });
+
+    expect(() => engine.sync("set", [1])).toThrow(QueryExecutionError);
+    expect(guarded).toEqual([0, 1]);
+  });
+
+  test("reports listener failures before a follow-up query failure and delivers no partial batch", () => {
+    const engine = createSetEngine(2);
+    const listenerError = new Error("listener failed at 1");
+    const healthy: number[] = [];
+
+    using _writer = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) engine.sync("set", [2]);
+    });
+    using _thrower = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      if (value === 1) throw listenerError;
+    });
+    using _healthy = engine.subscribe({ name: "value", params: [] }, ({ value }) => {
+      healthy.push(value);
+    });
+    using _guarded = engine.subscribe({ name: "guarded", params: [] }, () => {});
+
+    try {
+      engine.sync("set", [1]);
+      expect.unreachable("expected AggregateError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AggregateError);
+      const [first, last] = (error as AggregateError).errors;
+      expect(first).toBe(listenerError);
+      expect(last).toBeInstanceOf(QueryExecutionError);
+    }
+    // Batch two failed in its query phase, so no listener received value 2.
+    expect(healthy).toEqual([0, 1]);
   });
 });

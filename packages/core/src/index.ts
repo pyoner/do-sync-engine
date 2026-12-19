@@ -1,4 +1,4 @@
-export { topicKey } from "./canonical.ts";
+export { cloneTopic, topicKey } from "./canonical.ts";
 export { SyncEngine } from "./engine.ts";
 export {
   MutationExecutionError,

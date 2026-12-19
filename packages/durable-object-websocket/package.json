@@ -19,6 +19,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./client": "./src/client.ts",
+    "./hub": "./src/hub.ts",
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -30,6 +31,10 @@
       "./client": {
         "types": "./dist/client.d.mts",
         "default": "./dist/client.mjs"
+      },
+      "./hub": {
+        "types": "./dist/hub.d.mts",
+        "default": "./dist/hub.mjs"
       },
       "./package.json": "./package.json"
     },

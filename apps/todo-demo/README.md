@@ -8,7 +8,7 @@ A real-time todo application built with Svelte, `@do-sync-engine/core`, and a Cl
 2. Add todos with the input at the top; toggle or delete them from the list.
 3. Switch between **All**, **Active** and **Completed** to change the live query.
 4. Open the URL in a second tab: changes appear in both tabs without a reload.
-5. Use **Disconnect** / **Connect** to drop and restore the WebSocket.
+5. Use **Disconnect** / **Connect** to pause and resume the WebSocket. While disconnected, the list clears and you can still change the filter. **Connect** restores the selected filter and shows changes that other tabs made in the meantime.
 
 ## Prerequisites
 

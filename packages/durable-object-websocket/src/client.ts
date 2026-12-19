@@ -11,6 +11,8 @@ import type {
   Topics,
 } from "@do-sync-engine/core";
 import {
+  assertJsonPreserved,
+  isTopic,
   isWireData,
   jsonCodec,
   parseServerMessage,
@@ -18,7 +20,7 @@ import {
   type ClientMessage,
   type Codec,
   type WireData,
-} from "./protocol";
+} from "./protocol.ts";
 
 export type SocketMessageEvent = { readonly data: unknown };
 
@@ -43,6 +45,23 @@ export function createWebSocketTransport<
   M extends MutationRecord = MutationRecord,
 >(options: WebSocketTransportOptions): SyncTransport<Q, M> {
   const codec = options.codec ?? jsonCodec;
+  const checkJson = codec === jsonCodec;
+
+  const encode = (message: ClientMessage): WireData => {
+    try {
+      return codec.encode(message);
+    } catch (error) {
+      throw toError(error);
+    }
+  };
+
+  const encodeTopic = (type: "subscribe" | "unsubscribe", topic: Topic): WireData => {
+    if (!isTopic(topic)) {
+      throw new TypeError("Topic must be an object with a string name and array params");
+    }
+    if (checkJson) assertJsonPreserved(topic.params, "topic.params");
+    return encode({ type, topic: { name: topic.name, params: topic.params } });
+  };
 
   return {
     connect(handlers: SyncTransportHandlers<Q>): SyncConnection<Q, M> {
@@ -51,6 +70,9 @@ export function createWebSocketTransport<
       const ws = new SocketCtor(options.url);
       let closed = false;
       let opened = false;
+      // A socket that starts closing or closed is terminal at once: operations do nothing,
+      // and `onClose` still arrives once, after connect() returns.
+      const startedClosed = ws.readyState >= 2;
 
       const cleanupListeners = () => {
         ws.removeEventListener("open", onOpen);
@@ -95,22 +117,27 @@ export function createWebSocketTransport<
         handlers.onError(err);
       };
 
-      const closeWith = (message: string) => {
+      const finish = (error: Error) => {
         if (closed) return;
         closed = true;
         cleanupListeners();
-        handlers.onClose(new Error(message));
+        try {
+          if (ws.readyState < 2) ws.close();
+        } catch {
+          // `error` is the reported cause.
+        }
+        handlers.onClose(error);
       };
 
-      const onError = () => closeWith("WebSocket connection failed");
-      const onClose = () => closeWith("WebSocket connection closed");
+      const onError = () => finish(new Error("WebSocket connection failed"));
+      const onClose = () => finish(new Error("WebSocket connection closed"));
 
-      const send = (message: ClientMessage) => {
-        if (closed) return;
+      // Callers encode first, so a local failure throws before anything is sent.
+      const send = (data: WireData) => {
         try {
-          ws.send(codec.encode(message));
+          ws.send(data);
         } catch (error) {
-          handlers.onError(toError(error));
+          finish(new Error("WebSocket send failed", { cause: error }));
         }
       };
 
@@ -120,19 +147,28 @@ export function createWebSocketTransport<
 
       if (ws.readyState === 1) {
         queueMicrotask(onOpen);
-      } else {
+      } else if (ws.readyState === 0) {
         ws.addEventListener("open", onOpen);
+      } else {
+        queueMicrotask(onClose);
       }
 
       return {
         subscribe<Name extends StringKey<Q>>(topic: Topic<Name, OpParams<Q[Name]>>) {
-          send({ type: "subscribe", topic });
+          if (closed || startedClosed) return;
+          send(encodeTopic("subscribe", topic));
         },
         unsubscribe<Name extends StringKey<Q>>(topic: Topic<Name, OpParams<Q[Name]>>) {
-          send({ type: "unsubscribe", topic });
+          if (closed || startedClosed) return;
+          send(encodeTopic("unsubscribe", topic));
         },
         sync<Name extends StringKey<M>>(mutation: Name, params: OpParams<M[Name]>) {
-          send({ type: "sync", mutation, params });
+          if (closed || startedClosed) return;
+          if (typeof mutation !== "string" || !Array.isArray(params)) {
+            throw new TypeError("Mutation must be a string name with array params");
+          }
+          if (checkJson) assertJsonPreserved(params, "params");
+          send(encode({ type: "sync", mutation, params }));
         },
         [Symbol.dispose]() {
           if (closed) return;
@@ -145,5 +181,5 @@ export function createWebSocketTransport<
   };
 }
 
-export { jsonCodec } from "./protocol";
-export type { Codec, WireData } from "./protocol";
+export { jsonCodec } from "./protocol.ts";
+export type { Codec, WireData } from "./protocol.ts";

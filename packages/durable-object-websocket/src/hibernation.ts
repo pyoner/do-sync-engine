@@ -14,9 +14,13 @@ import {
   type Codec,
   type ServerMessage,
   type WireData,
-} from "./protocol";
+} from "./protocol.ts";
 
 const DEFAULT_TAG = "do-sync-engine";
+const FAILURE_CODE = 1011;
+const FAILURE_REASON = "Sync server failed for this connection";
+const GOING_AWAY_CODE = 1001;
+const GOING_AWAY_REASON = "Sync server is shutting down";
 
 export interface HibernatingSocket {
   send(data: WireData): void;
@@ -40,15 +44,22 @@ type ActiveEntry = {
   readonly subscription: Subscription;
 };
 
+type Entries = Map<string, ActiveEntry>;
+
 type HibernationAttachment = {
-  readonly topics: Topic[];
+  readonly topics: readonly Topic[];
 };
 
-function readTopics(raw: unknown): Topic[] {
-  if (raw === null || typeof raw !== "object") return [];
-  const candidate = (raw as { topics?: unknown }).topics;
-  if (!Array.isArray(candidate)) return [];
-  return candidate.filter(isTopic);
+function topicsOf(entries: Entries): Topic[] {
+  return [...entries.values()].map((entry) => entry.topic);
+}
+
+function closeQuietly(ws: HibernatingSocket, code?: number, reason?: string): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // The runtime may already have closed the socket.
+  }
 }
 
 export class WebSocketHub<
@@ -59,14 +70,16 @@ export class WebSocketHub<
   readonly #engine: SyncEngine<Q, M>;
   readonly #codec: Codec;
   readonly #tag: string;
-  readonly #sockets = new Map<HibernatingSocket, Map<string, ActiveEntry>>();
+  readonly #sockets = new Map<HibernatingSocket, Entries>();
 
   constructor(ctx: HibernationContext, engine: SyncEngine<Q, M>, options?: WebSocketHubOptions) {
     this.#ctx = ctx;
     this.#engine = engine;
     this.#codec = options?.codec ?? jsonCodec;
     this.#tag = options?.tag ?? DEFAULT_TAG;
-    this.#rehydrate();
+    for (const ws of this.#ctx.getWebSockets(this.#tag)) {
+      this.#restore(ws);
+    }
   }
 
   upgrade(request: Request): Response {
@@ -74,14 +87,29 @@ export class WebSocketHub<
       return new Response("This endpoint only accepts WebSocket requests.", { status: 400 });
     }
     const pair = new WebSocketPair();
-    const server = pair[1];
-    this.#ctx.acceptWebSocket(server, [this.#tag]);
-    server.serializeAttachment({ topics: [] } satisfies HibernationAttachment);
-    this.#sockets.set(server, new Map());
+    this.accept(pair[1]);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
+  accept(ws: HibernatingSocket): void {
+    // Accepting a socket that this hub already owns does nothing.
+    if (this.#sockets.has(ws)) return;
+    this.#ctx.acceptWebSocket(ws, [this.#tag]);
+    try {
+      ws.serializeAttachment({ topics: [] } satisfies HibernationAttachment);
+    } catch (error) {
+      closeQuietly(ws, FAILURE_CODE, FAILURE_REASON);
+      throw error;
+    }
+    this.#sockets.set(ws, new Map());
+  }
+
   webSocketMessage(ws: HibernatingSocket, message: WireData): void {
+    // A Durable Object can host several hubs with different tags. A socket that this hub
+    // does not own belongs to another hub, or is already closed: ignore it.
+    const entries = this.#sockets.get(ws);
+    if (entries === undefined) return;
+
     let parsed;
     try {
       parsed = decodeClientMessage(message, this.#codec);
@@ -90,70 +118,14 @@ export class WebSocketHub<
       return;
     }
 
-    const entries = this.#getEntries(ws);
-
     if (parsed.type === "subscribe") {
-      let key: string;
-      try {
-        key = topicKey(parsed.topic);
-      } catch (error) {
-        this.#sendError(ws, error);
-        return;
-      }
-
-      const previousTopics = [...entries.values()].map((entry) => entry.topic);
-      const nextTopics = entries.has(key)
-        ? [...entries.entries()].map(([entryKey, entry]) =>
-            entryKey === key ? parsed.topic : entry.topic,
-          )
-        : [...previousTopics, parsed.topic];
-
-      // Persist before subscribing so attachment overflow rolls back with no orphan listener.
-      try {
-        ws.serializeAttachment({ topics: nextTopics } satisfies HibernationAttachment);
-      } catch (error) {
-        this.#sendError(ws, error);
-        return;
-      }
-
-      let subscription: Subscription;
-      try {
-        subscription = this.#engine.subscribe(parsed.topic as never, (ev) => {
-          this.#send(ws, { type: "event", topic: ev.topic, value: ev.value });
-        });
-      } catch (error) {
-        try {
-          ws.serializeAttachment({ topics: previousTopics } satisfies HibernationAttachment);
-        } catch {
-          // Best-effort restore when subscribe fails.
-        }
-        this.#sendError(ws, error);
-        return;
-      }
-
-      const previous = entries.get(key);
-      entries.set(key, { topic: parsed.topic, subscription });
-      previous?.subscription();
+      this.#subscribe(ws, entries, parsed.topic);
       return;
     }
-
     if (parsed.type === "unsubscribe") {
-      let key: string;
-      try {
-        key = topicKey(parsed.topic);
-      } catch (error) {
-        this.#sendError(ws, error);
-        return;
-      }
-
-      const previous = entries.get(key);
-      if (previous === undefined) return;
-      entries.delete(key);
-      previous.subscription();
-      this.#persistTopics(ws, entries);
+      this.#unsubscribe(ws, entries, parsed.topic);
       return;
     }
-
     try {
       this.#engine.sync(parsed.mutation as never, parsed.params as never);
     } catch (error) {
@@ -162,98 +134,172 @@ export class WebSocketHub<
   }
 
   webSocketClose(ws: HibernatingSocket, code: number, reason: string, _wasClean?: boolean): void {
-    this.#cleanup(ws);
-    try {
-      // RFC 6455 forbids passing reserved codes (1005, 1006, 1015) to close().
-      if (code === 1000 || (code >= 3000 && code <= 4999)) ws.close(code, reason);
-      else ws.close();
-    } catch {
-      // Socket may already be closed by the runtime.
-    }
+    if (!this.#drop(ws)) return;
+    // RFC 6455 forbids passing reserved codes (1005, 1006, 1015) to close().
+    if (code === 1000 || (code >= 3000 && code <= 4999)) closeQuietly(ws, code, reason);
+    else closeQuietly(ws);
   }
 
   webSocketError(ws: HibernatingSocket, _error?: unknown): void {
-    this.#cleanup(ws);
+    this.#drop(ws);
   }
 
+  /** Cancels all Subscriptions and closes every socket that this hub owns with 1001. */
   [Symbol.dispose](): void {
     for (const ws of [...this.#sockets.keys()]) {
-      this.#cleanup(ws);
+      if (this.#drop(ws)) closeQuietly(ws, GOING_AWAY_CODE, GOING_AWAY_REASON);
     }
   }
 
-  #rehydrate(): void {
-    for (const ws of this.#ctx.getWebSockets(this.#tag)) {
-      let topics: Topic[] = [];
+  #subscribe(ws: HibernatingSocket, entries: Entries, topic: Topic): void {
+    let key: string;
+    try {
+      key = topicKey(topic);
+    } catch (error) {
+      this.#sendError(ws, error);
+      return;
+    }
+
+    const previousTopics = topicsOf(entries);
+    const nextTopics = entries.has(key)
+      ? [...entries.entries()].map(([entryKey, entry]) => (entryKey === key ? topic : entry.topic))
+      : [...previousTopics, topic];
+
+    // Persist before subscribing so attachment overflow leaves no orphan listener.
+    try {
+      ws.serializeAttachment({ topics: nextTopics } satisfies HibernationAttachment);
+    } catch (error) {
+      this.#sendError(ws, error);
+      return;
+    }
+
+    let subscription: Subscription;
+    try {
+      subscription = this.#engine.subscribe(topic as never, (event) => {
+        this.#send(ws, { type: "event", topic: event.topic, value: event.value });
+      });
+    } catch (error) {
+      if (this.#sockets.get(ws) !== entries) return;
+      if (this.#persist(ws, previousTopics)) this.#sendError(ws, error);
+      return;
+    }
+
+    // The first Event can terminate the socket before subscribe returns.
+    if (this.#sockets.get(ws) !== entries) {
+      subscription();
+      return;
+    }
+    const previous = entries.get(key);
+    entries.set(key, { topic, subscription });
+    previous?.subscription();
+  }
+
+  #unsubscribe(ws: HibernatingSocket, entries: Entries, topic: Topic): void {
+    let key: string;
+    try {
+      key = topicKey(topic);
+    } catch (error) {
+      this.#sendError(ws, error);
+      return;
+    }
+
+    const previous = entries.get(key);
+    if (previous === undefined) return;
+    const remaining = topicsOf(entries).filter((entry) => entry !== previous.topic);
+    if (!this.#persist(ws, remaining)) return;
+    entries.delete(key);
+    previous.subscription();
+  }
+
+  #restore(ws: HibernatingSocket): void {
+    // Register first so error delivery and termination see this socket as live.
+    const entries: Entries = new Map();
+    this.#sockets.set(ws, entries);
+
+    let raw: unknown;
+    try {
+      raw = ws.deserializeAttachment();
+    } catch (error) {
+      if (this.#sendError(ws, error)) this.#persist(ws, []);
+      return;
+    }
+
+    const stored = typeof raw === "object" && raw !== null && "topics" in raw ? raw.topics : null;
+    const candidates: readonly unknown[] = Array.isArray(stored) ? stored : [];
+    let dirty = candidates !== stored;
+
+    for (const topic of candidates) {
+      if (!isTopic(topic)) {
+        dirty = true;
+        continue;
+      }
+      let key: string;
+      let subscription: Subscription;
+      let silent = true;
       try {
-        topics = readTopics(ws.deserializeAttachment());
-      } catch (error) {
-        this.#sendError(ws, error);
-      }
-
-      const entries = new Map<string, ActiveEntry>();
-      this.#sockets.set(ws, entries);
-      let dirty = false;
-
-      for (const topic of topics) {
-        try {
-          const key = topicKey(topic);
-          let silent = true;
-          const subscription = this.#engine.subscribe(topic as never, (ev) => {
-            if (!silent) this.#send(ws, { type: "event", topic: ev.topic, value: ev.value });
-          });
-          silent = false;
-          const previous = entries.get(key);
-          entries.set(key, { topic, subscription });
-          previous?.subscription();
-        } catch (error) {
+        key = topicKey(topic);
+        if (entries.has(key)) {
           dirty = true;
-          this.#sendError(ws, error);
+          continue;
         }
+        // The engine already sent this value before hibernation; seed deduplication only.
+        subscription = this.#engine.subscribe(topic as never, (event) => {
+          if (!silent) this.#send(ws, { type: "event", topic: event.topic, value: event.value });
+        });
+      } catch (error) {
+        dirty = true;
+        if (!this.#sendError(ws, error)) return;
+        continue;
       }
-
-      if (dirty) {
-        this.#persistTopics(ws, entries);
-      }
+      silent = false;
+      entries.set(key, { topic, subscription });
     }
+
+    if (dirty) this.#persist(ws, topicsOf(entries));
   }
 
-  #getEntries(ws: HibernatingSocket): Map<string, ActiveEntry> {
-    let entries = this.#sockets.get(ws);
-    if (entries === undefined) {
-      entries = new Map();
-      this.#sockets.set(ws, entries);
-    }
-    return entries;
-  }
-
-  #persistTopics(ws: HibernatingSocket, entries: Map<string, ActiveEntry>): void {
+  /** Writes the topic list. A failed write on a live socket terminates it. */
+  #persist(ws: HibernatingSocket, topics: readonly Topic[]): boolean {
     try {
-      ws.serializeAttachment({
-        topics: [...entries.values()].map((entry) => entry.topic),
-      } satisfies HibernationAttachment);
+      ws.serializeAttachment({ topics } satisfies HibernationAttachment);
+      return true;
     } catch {
-      // Keep running if socket is already tearing down.
+      this.#terminate(ws);
+      return false;
     }
   }
 
-  #send(ws: HibernatingSocket, message: ServerMessage): void {
-    if (!this.#sockets.has(ws)) return;
+  /** Returns false when the socket is gone or the message terminated it. */
+  #send(ws: HibernatingSocket, message: ServerMessage): boolean {
+    if (!this.#sockets.has(ws)) return false;
+    let data: WireData;
     try {
-      ws.send(this.#codec.encode(message));
+      data = this.#codec.encode(message);
     } catch {
-      this.#cleanup(ws);
+      this.#terminate(ws);
+      return false;
     }
+    try {
+      ws.send(data);
+    } catch {
+      this.#terminate(ws);
+      return false;
+    }
+    return true;
   }
 
-  #sendError(ws: HibernatingSocket, cause: unknown): void {
+  #sendError(ws: HibernatingSocket, cause: unknown): boolean {
     const error = toError(cause);
-    this.#send(ws, { type: "error", name: error.name, message: error.message });
+    return this.#send(ws, { type: "error", name: error.name, message: error.message });
   }
 
-  #cleanup(ws: HibernatingSocket): void {
+  #terminate(ws: HibernatingSocket): void {
+    if (this.#drop(ws)) closeQuietly(ws, FAILURE_CODE, FAILURE_REASON);
+  }
+
+  #drop(ws: HibernatingSocket): boolean {
     const entries = this.#sockets.get(ws);
-    if (entries === undefined) return;
+    if (entries === undefined) return false;
     this.#sockets.delete(ws);
     for (const entry of entries.values()) {
       entry.subscription();
@@ -261,7 +307,8 @@ export class WebSocketHub<
     try {
       ws.serializeAttachment({ topics: [] } satisfies HibernationAttachment);
     } catch {
-      // Socket may already be closed.
+      // The socket may already be closed.
     }
+    return true;
   }
 }

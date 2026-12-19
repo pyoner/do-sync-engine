@@ -15,6 +15,8 @@ import { DurableObjectWebSocket, WebSocketHub } from "../src/index.ts";
 export type FixtureQueries = {
   counter: Query<[string], { key: string; value: number }>;
   echoParams: Query<[bigint, undefined | null], { count: bigint; optional: undefined | null }>;
+  /** JSON cannot encode this result, so the hub must close the socket. */
+  unencodable: Query<[], bigint>;
 };
 export type FixtureMutations = { increment: Mutation<[string, number], void> };
 
@@ -38,6 +40,7 @@ function createFixtureEngine(ctx: DurableObjectState) {
       tables: new Set(),
       run: (count: bigint, optional: undefined | null) => ({ count, optional }),
     },
+    unencodable: { tables: [], run: () => 1n },
   } satisfies FixtureQueries;
   const mutations = {
     increment: {

@@ -144,6 +144,9 @@ export class SyncEngine<
   #flush(initialTables: ReadonlySet<string>): void {
     this.#flushing = true;
     let batchTables: ReadonlySet<string> = initialTables;
+    // Listener failures are reported after re-entrant Sync work drains, so a throwing
+    // listener cannot hide later Events from healthy listeners.
+    const listenerErrors: unknown[] = [];
 
     try {
       while (true) {
@@ -162,16 +165,27 @@ export class SyncEngine<
           readonly value: unknown;
           readonly nextFingerprint: string;
         }> = [];
-        for (const bucket of affected) {
-          const value = runQuery(this.#queries, bucket.topic.name, cloneValue(bucket.topic.params));
-          deliveries.push({
-            bucket,
-            value,
-            nextFingerprint: fingerprint(value),
-          });
+        try {
+          for (const bucket of affected) {
+            const value = runQuery(
+              this.#queries,
+              bucket.topic.name,
+              cloneValue(bucket.topic.params),
+            );
+            deliveries.push({
+              bucket,
+              value,
+              nextFingerprint: fingerprint(value),
+            });
+          }
+        } catch (queryError) {
+          if (listenerErrors.length === 0) throw queryError;
+          throw new AggregateError(
+            [...listenerErrors, queryError],
+            "One or more listeners threw during sync, then a query failed",
+          );
         }
 
-        const listenerErrors: unknown[] = [];
         for (const { bucket, value, nextFingerprint } of deliveries) {
           const snapshot = [...bucket.entries];
           for (const entry of snapshot) {
@@ -185,14 +199,14 @@ export class SyncEngine<
           }
         }
 
-        if (listenerErrors.length === 1) throw listenerErrors[0];
-        if (listenerErrors.length > 1) {
-          throw new AggregateError(listenerErrors, "One or more listeners threw during sync");
-        }
-
         if (this.#pendingTables.size === 0) break;
         batchTables = new Set(this.#pendingTables);
         this.#pendingTables.clear();
+      }
+
+      if (listenerErrors.length === 1) throw listenerErrors[0];
+      if (listenerErrors.length > 1) {
+        throw new AggregateError(listenerErrors, "One or more listeners threw during sync");
       }
     } finally {
       this.#flushing = false;

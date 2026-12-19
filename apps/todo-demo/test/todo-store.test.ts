@@ -141,9 +141,10 @@ describe("TodoStore plain WebSocket transport", () => {
     client.store.on("synced", (event) => syncedEvents.push(event));
 
     try {
-      client.connect();
-      await waitForContext(client.store, ({ status }) => status === "ready");
+      // Subscribe before connecting: the store restores the Topic when the socket opens.
       client.subscribe(allTopic, resultsKey);
+      client.connect();
+      await waitForContext(client.store, ({ topics }) => Array.isArray(topics[resultsKey]));
       const firstTitle = `store-${crypto.randomUUID()}`;
       expect(client.store.can.sync({ mutation: "addTodo", params: [firstTitle] })).toBe(true);
       client.sync("addTodo", [firstTitle]);
@@ -186,6 +187,7 @@ describe("TodoStore plain WebSocket transport", () => {
           ),
       );
 
+      // Rebinding the key releases the previous Topic.
       client.subscribe(incompleteTopic, resultsKey);
       await waitForContext(
         client.store,
@@ -196,7 +198,6 @@ describe("TodoStore plain WebSocket transport", () => {
               typeof todo === "object" && todo !== null && "id" in todo && todo.id === firstTodo.id,
           ),
       );
-      client.unsubscribe(allTopic);
 
       client.subscribe(completedTopic, resultsKey);
       await waitForContext(
@@ -208,7 +209,6 @@ describe("TodoStore plain WebSocket transport", () => {
               typeof todo === "object" && todo !== null && "id" in todo && todo.id === firstTodo.id,
           ),
       );
-      client.unsubscribe(incompleteTopic);
 
       client.sync("deleteTodo", [firstTodo.id]);
       await waitForContext(
@@ -220,7 +220,8 @@ describe("TodoStore plain WebSocket transport", () => {
               typeof todo === "object" && todo !== null && "id" in todo && todo.id === firstTodo.id,
           ),
       );
-      client.unsubscribe(completedTopic);
+      client.unsubscribe(completedTopic, resultsKey);
+      expect(client.store.getSnapshot().context.topics).toEqual({});
       client.disconnect();
       expect(client.store.getSnapshot().context.status).toBe("disconnected");
       expect(client.store.can.sync({ mutation: "deleteTodo", params: [firstTodo.id] })).toBe(false);
@@ -229,4 +230,92 @@ describe("TodoStore plain WebSocket transport", () => {
       socket.close();
     }
   });
+
+  it("resumes the selected Topic after disconnect and shows changes made while offline", async () => {
+    const sockets = await Promise.all([openSocket(), openSocket(), openSocket(), openSocket()]);
+    const freshSockets = [...sockets];
+    // Each connect() takes a new socket, as a browser WebSocket would.
+    const transport = () =>
+      createWebSocketTransport<TodoQueries, TodoMutations>({
+        url: "ws://example.com/api/todos",
+        WebSocket: class {
+          constructor() {
+            const next = freshSockets.shift();
+            if (next === undefined) throw new Error("No test socket left");
+            return next as unknown as ClientSocket;
+          }
+        } as unknown as new (url: string) => ClientSocket,
+      });
+    const client = createSyncStore({ transport: transport() });
+    const other = createSyncStore({ transport: transport() });
+    const key = "todos";
+    const allTopic: Topics<TodoQueries> = { name: "allTodos", params: [] };
+    const incompleteTopic: Topics<TodoQueries> = { name: "incompleteTodos", params: [] };
+    const titles = (context: StoreContext) =>
+      (context.topics[key] as TodoSummary[] | undefined)?.map((todo) => todo.title) ?? [];
+
+    try {
+      client.subscribe(allTopic, key);
+      client.connect();
+      await waitForContext(client.store, ({ topics }) => Array.isArray(topics[key]));
+
+      // An unchanged subscription resumes on reconnect without a new subscribe call.
+      client.disconnect();
+      expect(client.store.getSnapshot().context.topics).toEqual({});
+      client.connect();
+      await waitForContext(client.store, ({ topics }) => Array.isArray(topics[key]));
+
+      // While this client is offline, another client adds an active and a completed todo,
+      // and this client changes its filter to Active.
+      client.disconnect();
+      const activeTitle = `offline-active-${crypto.randomUUID()}`;
+      const completedTitle = `offline-completed-${crypto.randomUUID()}`;
+      other.subscribe(allTopic, key);
+      other.connect();
+      await waitForContext(other.store, ({ status }) => status === "ready");
+      other.sync("addTodo", [activeTitle]);
+      other.sync("addTodo", [completedTitle]);
+      const added = await waitForContext(
+        other.store,
+        (context) =>
+          titles(context).includes(activeTitle) && titles(context).includes(completedTitle),
+      );
+      const todos = added.topics[key] as TodoSummary[];
+      const completedTodo = todos.find((todo) => todo.title === completedTitle)!;
+      other.sync("toggleTodo", [completedTodo.id]);
+      await waitForContext(other.store, (context) =>
+        (context.topics[key] as TodoSummary[]).some(
+          (todo) => todo.id === completedTodo.id && todo.completed === 1,
+        ),
+      );
+      client.subscribe(incompleteTopic, key);
+
+      client.connect();
+      const resumed = await waitForContext(client.store, (context) =>
+        titles(context).includes(activeTitle),
+      );
+      // The restored Topic is incompleteTodos: the completed control is absent.
+      expect(Object.keys(resumed.topics)).toEqual([key]);
+      expect(titles(resumed)).not.toContain(completedTitle);
+
+      for (const todo of todos) {
+        if (todo.title === activeTitle || todo.title === completedTitle) {
+          other.sync("deleteTodo", [todo.id]);
+        }
+      }
+    } finally {
+      client[Symbol.dispose]();
+      other[Symbol.dispose]();
+      for (const socket of sockets) socket.close();
+    }
+  });
 });
+
+async function openSocket(): Promise<WebSocket> {
+  const response = await exports.default.fetch(
+    new Request("https://example.com/api/todos", { headers: { Upgrade: "websocket" } }),
+  );
+  const socket = response.webSocket!;
+  socket.accept();
+  return socket;
+}

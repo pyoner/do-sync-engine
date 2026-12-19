@@ -26,9 +26,8 @@
   let selectedFilter = $state.raw<(typeof filters)[number]>(filters[0]);
   let newTitle = $state("");
 
-  // Subscribe whenever the socket is ready; re-runs on filter change and reconnect.
+  // The store keeps this subscription across disconnects and restores it on connect.
   $effect(() => {
-    if ($status !== "ready") return;
     const topic = selectedFilter.topic;
     syncStore.subscribe(topic, RESULTS_KEY);
     return () => void syncStore.unsubscribe(topic, RESULTS_KEY);
@@ -87,14 +86,15 @@
         class:active={selectedFilter === filter}
         aria-pressed={selectedFilter === filter}
         onclick={() => (selectedFilter = filter)}
-        disabled={$status !== "ready"}
       >
         {filter.label}
       </button>
     {/each}
   </div>
 
-  {#if $status === "ready" && $items === undefined && $error === null}
+  {#if $status !== "ready"}
+    <p class="empty">Connect to see {selectedFilter.label.toLowerCase()} todos.</p>
+  {:else if $items === undefined}
     <p class="status" aria-live="polite">Loading {selectedFilter.label.toLowerCase()} todos…</p>
   {:else if !$items?.length}
     <p class="empty">No todos yet. Add one above!</p>

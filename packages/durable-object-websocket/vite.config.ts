@@ -6,6 +6,7 @@ export default defineConfig({
     entry: {
       index: "src/index.ts",
       client: "src/client.ts",
+      hub: "src/hub.ts",
     },
     exports: {
       devExports: true,
@@ -29,7 +30,7 @@ export default defineConfig({
     fileParallelism: false,
     projects: [
       {
-        test: { name: "node", include: ["tests/session.test.ts"] },
+        test: { name: "node", include: ["tests/hub.test.ts"] },
       },
       {
         test: { name: "cloudflare", include: ["tests/index.test.ts"] },

@@ -1,23 +1,37 @@
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vite-plus/test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { createWebSocketTransport, type ClientSocket } from "../src/client.ts";
 import type {
   ComposableSyncObject,
   FixtureMutations,
   FixtureQueries,
+  FixtureSyncObject,
 } from "./cloudflare-worker.ts";
 
 const worker = exports as unknown as {
   default: { fetch(request: Request): Promise<Response> };
 };
-const { COMPOSABLE_SYNC_OBJECT } = env as {
+const { COMPOSABLE_SYNC_OBJECT, FIXTURE_SYNC_OBJECT } = env as {
   COMPOSABLE_SYNC_OBJECT: DurableObjectNamespace<ComposableSyncObject>;
+  FIXTURE_SYNC_OBJECT: DurableObjectNamespace<FixtureSyncObject>;
 };
+
+function attachedKeys(stub: DurableObjectStub): Promise<unknown[]> {
+  return runInDurableObject(stub, (_instance, state) =>
+    state
+      .getWebSockets("do-sync-engine")
+      .flatMap(
+        (ws) => (ws.deserializeAttachment() as { topics: Array<{ params: unknown[] }> }).topics,
+      )
+      .map((topic) => topic.params[0]),
+  );
+}
 
 function createTrackedClient(socket: WebSocket) {
   const events: Array<{ topic: { name: string; params: readonly unknown[] }; value: unknown }> = [];
   const errors: Error[] = [];
+  const closes: Error[] = [];
   const waiters = new Set<() => void>();
   const notify = () => {
     for (const waiter of [...waiters]) waiter();
@@ -47,7 +61,10 @@ function createTrackedClient(socket: WebSocket) {
       errors.push(error);
       notify();
     },
-    onClose: () => {},
+    onClose: (error) => {
+      closes.push(error);
+      notify();
+    },
   });
 
   const waitFor = (predicate: () => boolean): Promise<void> => {
@@ -62,7 +79,7 @@ function createTrackedClient(socket: WebSocket) {
     });
   };
 
-  return { conn, events, errors, opened, waitFor };
+  return { conn, events, errors, closes, opened, waitFor };
 }
 
 async function connect(path = "/") {
@@ -217,6 +234,49 @@ describe("Durable Object WebSocket Hibernation transport", () => {
     } finally {
       client.conn[Symbol.dispose]();
       client.socket.close();
+    }
+  });
+
+  it("removes topics when the client closes the socket", async () => {
+    const { conn, events, waitFor, socket } = await connect();
+    const stub = FIXTURE_SYNC_OBJECT.getByName("default");
+    const key = `close-${crypto.randomUUID()}`;
+    conn.subscribe({ name: "counter", params: [key] });
+    await waitFor(() => events.length === 1);
+    expect(await attachedKeys(stub)).toContain(key);
+
+    socket.close(1000, "done");
+    await vi.waitFor(async () => expect(await attachedKeys(stub)).not.toContain(key));
+    conn[Symbol.dispose]();
+  });
+
+  it("closes the socket with 1011 when an Event cannot be encoded", async () => {
+    const { conn, closes, waitFor, socket } = await connect();
+    const closed = new Promise<number>((resolve) => {
+      socket.addEventListener("close", (event) => resolve(event.code));
+    });
+    conn.subscribe({ name: "unencodable", params: [] });
+    expect(await closed).toBe(1011);
+    await waitFor(() => closes.length === 1);
+  });
+
+  it("restores Subscriptions silently after the Durable Object is evicted", async () => {
+    const { conn, events, waitFor, socket } = await connect();
+    try {
+      const key = `wake-${crypto.randomUUID()}`;
+      conn.subscribe({ name: "counter", params: [key] });
+      await waitFor(() => events.length === 1);
+
+      await evictDurableObject(FIXTURE_SYNC_OBJECT.getByName("default"));
+      conn.sync("increment", [key, 2]);
+      await waitFor(() => events.length === 2);
+      expect(events.map((e) => e.value)).toEqual([
+        { key, value: 0 },
+        { key, value: 2 },
+      ]);
+    } finally {
+      conn[Symbol.dispose]();
+      socket.close();
     }
   });
 
