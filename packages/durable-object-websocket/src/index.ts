@@ -1,4 +1,4 @@
-export { DurableObjectWebSocket } from "./durable-object-websocket";
+export { DurableObjectWebSocket, upgradeWebSocket } from "./durable-object-websocket";
 export { jsonCodec } from "./protocol";
 export { SocketSession } from "./session";
 export type { ClientMessage, Codec, ServerMessage, WireData } from "./protocol";

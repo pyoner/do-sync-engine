@@ -29,6 +29,9 @@ export default defineConfig({
     fileParallelism: false,
     projects: [
       {
+        test: { name: "node", include: ["tests/session.test.ts"] },
+      },
+      {
         test: { name: "cloudflare", include: ["tests/index.test.ts"] },
         plugins: [
           cloudflareTest({
@@ -37,6 +40,7 @@ export default defineConfig({
               compatibilityDate: "2026-07-28",
               durableObjects: {
                 FIXTURE_SYNC_OBJECT: { className: "FixtureSyncObject", useSQLite: true },
+                COMPOSABLE_SYNC_OBJECT: { className: "ComposableSyncObject", useSQLite: true },
               },
             },
           }),

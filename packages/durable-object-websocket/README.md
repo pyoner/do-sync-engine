@@ -25,6 +25,20 @@ export default {
 } satisfies ExportedHandler<Env>;
 ```
 
+Or compose `upgradeWebSocket(engine, request, options?)` inside any `DurableObject` that also handles HTTP routes, alarms, or multiple engines:
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import { upgradeWebSocket } from "@do-sync-engine/durable-object-websocket";
+
+export class TodoStore extends DurableObject<Env> {
+  fetch(request: Request): Response {
+    if (new URL(request.url).pathname === "/health") return new Response("ok");
+    return upgradeWebSocket(this.#engine, request);
+  }
+}
+```
+
 Browser client (`@do-sync-engine/durable-object-websocket/client`, zero `cloudflare:workers` import):
 
 ```ts
@@ -37,7 +51,7 @@ const transport = createWebSocketTransport<Queries, Mutations>({
 
 Bind the class as a Durable Object in `wrangler.jsonc`. Non-WebSocket requests to the object get a `400` response.
 
-- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket`, `SocketSession`, `jsonCodec`, and wire/socket types.
+- `@do-sync-engine/durable-object-websocket` — `DurableObjectWebSocket`, `upgradeWebSocket`, `SocketSession`, `jsonCodec`, and wire/socket types.
 - `@do-sync-engine/durable-object-websocket/client` — `createWebSocketTransport` and `jsonCodec` for browsers and custom WebSocket clients.
 
 ### Wire protocol
